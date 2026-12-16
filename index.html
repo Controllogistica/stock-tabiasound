@@ -385,7 +385,112 @@ const { useState, useEffect, useRef, useCallback } = React;
 /* ====== CONFIG ====== */
 const SUPABASE_URL = "https://qnpcrhapvyynwvuljxze.supabase.co";
 const SUPABASE_ANON = "sb_publishable_Ce1Ig7Z_Jdl0NkdqCv3Cog_vNAo606S";
-const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON);
+const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON, {global:{fetch:function(a,b){ return OFF.fetchOff(a,b); }}});
+/* ====== MODO SIN CONEXIÓN (16/12/2026) ======
+   Se activa por PC con ?offline=1 (y se apaga con ?offline=0). Con el modo activo:
+   - la app guarda una copia de lo último que leyó de la base y la usa si no hay internet;
+   - guarda el catálogo completo (unidades y productos) para poder escanear sin internet;
+   - las salidas/devoluciones sin internet quedan en una cola y se suben solas al volver
+     (cada una con su op_id: la base no la aplica dos veces). Lo que no se pueda aplicar va a "Conflictos".
+   - cada PC tiene un área: sin internet solo saca equipos de su área (Iluminación incluye Generadores y Accesorios). */
+const OFF=(function(){
+  const K=k=>'stock_off_'+k;
+  try{ const q=new URLSearchParams(location.search); if(q.get('offline')==='1') localStorage.setItem('stock_offline','1'); if(q.get('offline')==='0'){ localStorage.removeItem('stock_offline'); } }catch(e){}
+  const activo=()=>{ try{ return localStorage.getItem('stock_offline')==='1'; }catch(e){ return false; } };
+  let sinRed=false; let catMem=null; let subiendo=false;
+  const emit=()=>{ try{ window.dispatchEvent(new Event('stock-off')); }catch(e){} };
+  const setSinRed=v=>{ if(v!==sinRed){ sinRed=v; emit(); } };
+  const esRed=e=>/fetch|network|load failed|timeout|aborted|offline/i.test(String((e&&(e.message||e.details))||e||''));
+  const READ_RPC=['remito_esperado','remito_novedades','stock_disp_rango'];
+  const hash=s=>{ let h=0; for(let i=0;i<s.length;i++){ h=((h<<5)-h+s.charCodeAt(i))|0; } return String(h>>>0); };
+  const keyOf=(url,m,body)=> m==='GET'?url:(url+(url.indexOf('?')>=0?'&':'?')+'__b='+hash(body||''));
+  async function fetchOff(input,init){
+    const url=typeof input==='string'?input:input.url;
+    const m=((init&&init.method)||(input&&input.method)||'GET').toUpperCase();
+    const rpcName=(url.match(/\/rest\/v1\/rpc\/([a-z_0-9]+)/)||[])[1];
+    const cacheable=activo() && url.indexOf('/rest/v1/')>=0 && ((m==='GET'&&!rpcName)||(m==='POST'&&rpcName&&READ_RPC.indexOf(rpcName)>=0));
+    const body=(init&&typeof init.body==='string')?init.body:'';
+    try{
+      const res=await fetch(input,init);
+      setSinRed(false);
+      if(cacheable && res.ok && window.caches){ try{ const c=await caches.open('stock-datos-v1'); await c.put(new Request(keyOf(url,m,body)), res.clone()); localStorage.setItem(K('ultimo_dato'),String(Date.now())); }catch(e){} }
+      return res;
+    }catch(err){
+      if(activo()) setSinRed(true);
+      if(cacheable && window.caches){ try{ const c=await caches.open('stock-datos-v1'); const hit=await c.match(new Request(keyOf(url,m,body))); if(hit) return hit; }catch(e){} }
+      throw err;
+    }
+  }
+  // ---- catálogo local ----
+  async function guardarCatalogo(){
+    if(!activo()) return;
+    try{
+      const all=async(tabla,cols)=>{ let out=[],d=0; for(;;){ const {data,error}=await sb.from(tabla).select(cols).range(d,d+999); if(error) throw error; out=out.concat(data||[]); if(!data||data.length<1000) break; d+=1000; } return out; };
+      const [un,pr,ar]=await Promise.all([all('stock_unidades','id,codigo,estado,producto_id,activo'), all('stock_productos','id,nombre,codigo_granel,codigo_producto,cantidad_total,area_id'), all('stock_areas','id,nombre')]);
+      catMem={t:Date.now(),un,pr,ar};
+      if(window.caches){ const c=await caches.open('stock-local-v1'); await c.put(new Request('./__stock_catalogo'), new Response(JSON.stringify(catMem))); }
+      emit();
+    }catch(e){ console.warn('catálogo sin conexión',e); }
+  }
+  async function catalogo(){
+    if(catMem) return catMem;
+    try{ if(window.caches){ const c=await caches.open('stock-local-v1'); const r=await c.match(new Request('./__stock_catalogo')); if(r){ catMem=await r.json(); return catMem; } } }catch(e){}
+    return null;
+  }
+  // ---- área de la PC ----
+  const AREAS_PC={'Sonido':['Sonido'],'Iluminación':['Iluminación','Generadores','General/Accesorios'],'Pantallas LED/Video':['Pantallas LED/Video'],'Sistemas Inalámbricos':['Sistemas Inalámbricos']};
+  const area=()=>{ try{ return localStorage.getItem(K('area'))||''; }catch(e){ return ''; } };
+  const setArea=a=>{ try{ if(a) localStorage.setItem(K('area'),a); else localStorage.removeItem(K('area')); }catch(e){} emit(); };
+  function areaPermitida(prod,cat){
+    const a=area(); if(!a) return true;
+    const ar=((cat&&cat.ar)||[]).find(x=>prod&&x.id===prod.area_id);
+    return (AREAS_PC[a]||[a]).indexOf(ar?ar.nombre:'')>=0;
+  }
+  // ---- cola de movimientos ----
+  const leer=k=>{ try{ return JSON.parse(localStorage.getItem(K(k))||'[]'); }catch(e){ return []; } };
+  const escribir=(k,a)=>{ try{ localStorage.setItem(K(k),JSON.stringify(a)); }catch(e){} emit(); };
+  const cola=()=>leer('cola'); const conflictos=()=>leer('conflictos');
+  function encolar(fn,args,info){ const a=cola(); a.push({fn:fn,args:args,info:info||{},t:Date.now()}); escribir('cola',a); }
+  function quitarConflicto(op){ escribir('conflictos',conflictos().filter(x=>x.args.p_op!==op)); }
+  async function subir(){
+    if(subiendo||!cola().length) return;
+    subiendo=true; emit();
+    try{
+      const s=await sb.auth.getSession(); if(!s||!s.data||!s.data.session) return;   // sin sesión válida no se sube: queda esperando
+      for(;;){
+        const q=cola(); if(!q.length) break; const op=q[0]; let res;
+        try{ const r=await sb.rpc(op.fn,op.args); if(r.error){ if(esRed(r.error)||/jwt|token/i.test(r.error.message||'')) break; res={ok:false,motivo:r.error.message}; } else res=r.data||{}; }
+        catch(e){ break; }
+        escribir('cola',cola().filter(x=>x.args.p_op!==op.args.p_op));
+        if(res && res.ok===false && res.motivo!=='ya_devuelta'){ const cf=conflictos(); cf.push(Object.assign({},op,{motivo:res.motivo,en:Date.now()})); escribir('conflictos',cf); }
+      }
+    } finally { subiendo=false; emit(); }
+  }
+  // efecto de la cola sobre las líneas de un remito (para verlas en pantalla antes de subir)
+  function aplicarCola(remitoId,lineas){
+    let ls=lineas.map(l=>Object.assign({},l));
+    cola().forEach(op=>{
+      const a=op.args, i=op.info||{}, iso=new Date(op.t).toISOString();
+      if(op.fn==='stock_salida_unidad' && a.p_remito===remitoId) ls.push({id:'q_'+a.p_op,remito_id:remitoId,unidad_id:a.p_unidad,producto_id:i.producto_id||null,cantidad:1,cantidad_devuelta:0,devuelto:false,fecha_salida:iso,_u:{id:a.p_unidad,codigo:i.codigo||'',estado:'en_evento'},_p:i.producto_id?{id:i.producto_id,nombre:i.nombre||'',codigo_granel:i.codigo_granel||null}:null,_pend:true});
+      if(op.fn==='stock_salida_granel' && a.p_remito===remitoId) ls.push({id:'q_'+a.p_op,remito_id:remitoId,unidad_id:null,producto_id:a.p_producto,cantidad:a.p_cantidad,cantidad_devuelta:0,devuelto:false,fecha_salida:iso,_u:null,_p:{id:a.p_producto,nombre:i.nombre||'',codigo_granel:i.codigo_granel||null},_pend:true});
+      if(op.fn==='stock_devolver_linea'){ ls=ls.map(l=>{ if(l.id!==a.p_linea) return l; const o=Object.assign({},l,{_pend:true}); if(l.unidad_id){ o.devuelto=true; o.fecha_devolucion=iso; } else { o.cantidad_devuelta=Math.min((Number(l.cantidad_devuelta)||0)+(Number(a.p_cantidad)||0),Number(l.cantidad)||0); o.devuelto=o.cantidad_devuelta>=(Number(l.cantidad)||0); } return o; }); }
+    });
+    return ls;
+  }
+  // estado de una unidad según el catálogo + la cola
+  function estadoUnidad(u){
+    let e=u.estado;
+    cola().forEach(op=>{ if(op.fn==='stock_salida_unidad'&&op.args.p_unidad===u.id) e='en_evento'; if(op.fn==='stock_devolver_linea'&&op.info&&op.info.unidad_id===u.id) e='disponible'; });
+    return e;
+  }
+  const ultimoDato=()=>{ try{ return Number(localStorage.getItem(K('ultimo_dato'))||0); }catch(e){ return 0; } };
+  // perfil guardado para entrar sin internet (vence a las 72 h sin conectarse)
+  const guardarPerfil=(user,perfil)=>{ if(!activo()) return; try{ localStorage.setItem(K('perfil'),JSON.stringify({user:{id:user.id,email:user.email},perfil:perfil,t:Date.now()})); }catch(e){} };
+  const perfilGuardado=()=>{ try{ const o=JSON.parse(localStorage.getItem(K('perfil'))||'null'); if(!o) return null; if(Date.now()-o.t>72*3600*1000) return null; return o; }catch(e){ return null; } };
+  async function borrarDatosLocales(){ try{ if(window.caches){ await caches.delete('stock-datos-v1'); await caches.delete('stock-local-v1'); } localStorage.removeItem(K('perfil')); localStorage.removeItem(K('ultimo_dato')); catMem=null; }catch(e){} }
+  return {activo,fetchOff,sinRed:()=>sinRed,esRed,guardarCatalogo,catalogo,area,setArea,AREAS_PC,areaPermitida,cola,conflictos,encolar,quitarConflicto,subir,aplicarCola,estadoUnidad,ultimoDato,guardarPerfil,perfilGuardado,borrarDatosLocales,subiendo:()=>subiendo};
+})();
+
 const PAGE_SIZE = 24;
 
 const AREA_COLORS = {
@@ -401,16 +506,26 @@ function App(){
   const [perfil,setPerfil]=useState(undefined);
 
   useEffect(()=>{
-    sb.auth.getSession().then(({data})=>setSession(data.session||null));
-    const {data:sub}=sb.auth.onAuthStateChange((_e,s)=>setSession(s||null));
+    const offSes=()=>{ const g=OFF.activo()&&OFF.perfilGuardado(); return g?{user:g.user,__offline:true}:null; };
+    sb.auth.getSession().then(({data,error})=>{
+      const s=(data&&data.session)||null;
+      if(!s && error && OFF.esRed(error)){ setSession(offSes()); return; }   // sin internet: entra con el último usuario de esta PC
+      setSession(s);
+    }).catch(()=>setSession(offSes()));
+    const {data:sub}=sb.auth.onAuthStateChange((_e,s)=>{ if(!s && OFF.activo() && OFF.sinRed()) return; setSession(s||null); });
     return ()=>sub.subscription.unsubscribe();
   },[]);
 
   useEffect(()=>{
     if(session===undefined) return;
     if(!session){ setPerfil(null); return; }
+    if(session.__offline){ const g=OFF.perfilGuardado(); setPerfil((g&&g.perfil)||{__sinperfil:true}); return; }
     sb.from('perfiles').select('*').eq('id',session.user.id).maybeSingle()
-      .then(({data})=>setPerfil(data||{__sinperfil:true}));
+      .then(({data,error})=>{
+        if(!data && error && OFF.esRed(error)){ const g=OFF.perfilGuardado(); if(g&&g.user.id===session.user.id){ setPerfil(g.perfil); return; } }
+        if(data) OFF.guardarPerfil(session.user,data);
+        setPerfil(data||{__sinperfil:true});
+      });
   },[session]);
 
   if(session===undefined||(session&&perfil===undefined))
@@ -945,13 +1060,30 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
     const um={},pm={};
     if(uids.length){ const {data}=await sb.from('stock_unidades').select('id,codigo,estado').in('id',uids); (data||[]).forEach(u=>{um[u.id]=u;}); }
     if(pids.length){ const {data}=await sb.from('stock_productos').select('id,nombre,codigo_granel').in('id',pids); (data||[]).forEach(p=>{pm[p.id]=p;}); }
-    setLineas(lns.map(l=>{ const o={...l}; o._u=um[l.unidad_id]||null; o._p=pm[l.producto_id]||null; return o; }));
+    let out=lns.map(l=>{ const o={...l}; o._u=um[l.unidad_id]||null; o._p=pm[l.producto_id]||null; return o; });
+    if(OFF.activo()){
+      const cat=await OFF.catalogo();
+      if(cat){ out=out.map(o=>{ if(o.unidad_id&&!o._u){ const u=cat.un.find(x=>x.id===o.unidad_id); if(u) o._u={id:u.id,codigo:u.codigo,estado:u.estado}; } if(o.producto_id&&!o._p){ const pp=cat.pr.find(x=>x.id===o.producto_id); if(pp) o._p={id:pp.id,nombre:pp.nombre,codigo_granel:pp.codigo_granel}; } return o; }); }
+      out=OFF.aplicarCola(r.id,out);
+    }
+    setLineas(out);
   },[r.id]);
+  useEffect(()=>{ if(!OFF.activo()) return; const f=()=>{ if(!OFF.cola().length) loadLineas(); }; window.addEventListener('stock-off',f); return ()=>window.removeEventListener('stock-off',f); },[loadLineas]);
   useEffect(()=>{ loadLineas(); },[loadLineas]); useEffect(()=>{ (async()=>{ const {data}=await sb.rpc('remito_esperado',{p_remito_id:r.id}); setEsperado(data||[]); })(); },[r.id, espRefresh]); useEffect(()=>{ (async()=>{ const {data}=await sb.rpc('remito_novedades',{p_remito_id:r.id}); setNovs(data||[]); })(); },[r.id]); async function _espSet(pid,val){ const c=parseFloat(val)||0; await sb.rpc('remito_esperado_upsert',{p_remito_id:r.id,p_producto_id:pid,p_cantidad:c}); setEspRefresh(x=>x+1); } async function _espDel(pid){ if(!confirm('¿Quitar este ítem de lo que hay que preparar?')) return; await sb.rpc('remito_esperado_quitar',{p_remito_id:r.id,p_producto_id:pid}); setEspRefresh(x=>x+1); } async function _espBuscar(q){ setEspQ(q); if(!q||q.length<2){ setEspRes([]); return; } const {data}=await sb.from('stock_productos').select('id,nombre').ilike('nombre','%'+q+'%').not('archivado','is',true).order('nombre').limit(15); setEspRes(data||[]); } async function _espAdd(p){ const ex=(esperado||[]).find(x=>x.producto_id===p.id); const c=(ex?ex.esperada:0)+1; await sb.rpc('remito_esperado_upsert',{p_remito_id:r.id,p_producto_id:p.id,p_cantidad:c}); setEspQ(''); setEspRes([]); setEspRefresh(x=>x+1); }
 
   /* 16/12/2026: salidas/devoluciones/movimientos se graban en UNA operación en la base (antes 2-6 escrituras sueltas). */
   const _opId=()=>{ try{ return crypto.randomUUID(); }catch(e){ return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g,function(ch){const r=Math.random()*16|0;return (ch==='x'?r:(r&0x3|0x8)).toString(16);}); } };
-  const _rpcMov=async(fn,args)=>{ const {data,error}=await sb.rpc(fn,Object.assign({p_empresa:EMPRESA_ID,p_op:_opId()},args)); if(error){ aviso('No se pudo grabar: '+error.message); return null; } return data||{}; };
+  const _rpcMov=async(fn,args,info)=>{
+    const full=Object.assign({p_empresa:EMPRESA_ID,p_op:_opId()},args);
+    const {data,error}=await sb.rpc(fn,full);
+    if(error){
+      if(OFF.activo() && OFF.esRed(error)){ OFF.encolar(fn,full,Object.assign({evento:r.evento||''},info||{})); return {ok:true,encolado:true}; }   // sin internet: queda en la cola y se sube sola
+      aviso('No se pudo grabar: '+error.message); return null;
+    }
+    return data||{};
+  };
+  const _sinRed=()=>OFF.activo()&&OFF.sinRed();
+  const _soloConRed=()=>{ if(_sinRed()){ alert('Sin conexión: esto se puede hacer cuando vuelva internet. Mientras tanto podés seguir escaneando salidas y devoluciones.'); return true; } return false; };
   const logHist=async(o)=>{ await sb.from('stock_historial').insert({empresa_id:EMPRESA_ID,unidad_id:o.unidad_id||null,producto_id:o.producto_id||null,remito_id:r.id,accion:o.accion,detalle:o.detalle||null,usuario_id:userId}); };
   const refocus=()=>{ if(inputRef.current) inputRef.current.focus(); };
   const aviso=m=>{ if(showToast) showToast(m); else alert(m); };
@@ -979,7 +1111,7 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
   const salidaGranelNormal=async(p,qtyDefault)=>{
     const qty=Number(prompt('Cantidad de "'+p.nombre+'" a sacar:',String(qtyDefault||1)))||0;
     if(qty>0){
-      const _rs=await _rpcMov('stock_salida_granel',{p_remito:r.id,p_producto:p.id,p_cantidad:Math.round(qty),p_detalle:'Salida x'+qty+' — '+(r.evento||'remito')});
+      const _rs=await _rpcMov('stock_salida_granel',{p_remito:r.id,p_producto:p.id,p_cantidad:Math.round(qty),p_detalle:'Salida x'+qty+' — '+(r.evento||'remito')},{nombre:p.nombre,codigo_granel:p.codigo_granel||null});
       if(_rs && _rs.ok===false) aviso('No se pudo sacar "'+p.nombre+'" ('+_rs.motivo+')');
       loadLineas();
     }
@@ -1019,8 +1151,30 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
   const cancelReubic=()=>{ resolverReubic({mover:false, tomarStock:true}); };   // botón "No, tomar de stock"
   const cerrarReubic=()=>{ resolverReubic({mover:false, tomarStock:false}); };  // X / tocar afuera = saltear
 
+  const scanSalidaSinRed=async(c)=>{
+    const cat=await OFF.catalogo();
+    if(!cat){ aviso('Sin conexión y sin catálogo guardado en esta PC: no se puede escanear.'); return; }
+    const C=c.toUpperCase();
+    const u=cat.un.find(x=>x.activo!==false&&String(x.codigo||'').toUpperCase()===C);
+    if(u){
+      const pr=cat.pr.find(x=>x.id===u.producto_id);
+      if(!OFF.areaPermitida(pr,cat)){ aviso('Sin conexión esta PC solo saca equipos de '+OFF.area()+': '+c); return; }
+      if((lineas||[]).some(l=>l.unidad_id===u.id&&!l.devuelto)){ aviso('Ya está en este remito: '+c); return; }
+      if(OFF.estadoUnidad(u)==='en_evento'){ aviso('Figura afuera en otro remito: '+c+'. Sin conexión no se puede mover; apartalo y resolvelo cuando vuelva internet.'); return; }
+      await _rpcMov('stock_salida_unidad',{p_remito:r.id,p_unidad:u.id,p_detalle:'Salida — '+(r.evento||'remito')},{codigo:u.codigo,producto_id:u.producto_id,nombre:pr?pr.nombre:''});
+      loadLineas(); return;
+    }
+    const p=cat.pr.find(x=>String(x.codigo_granel||'').toUpperCase()===C)||cat.pr.find(x=>String(x.codigo_producto||'').toUpperCase()===C);
+    if(p){
+      if(!OFF.areaPermitida(p,cat)){ aviso('Sin conexión esta PC solo saca equipos de '+OFF.area()+': '+c); return; }
+      await salidaGranelNormal(p,1); return;
+    }
+    aviso('No encontrado (sin conexión): '+c);
+  };
   const scanSalida=async(c)=>{
-    const {data:u}=await sb.from('stock_unidades').select('id,codigo,estado,producto_id,activo').ilike('codigo',_cesc(c)).eq('activo',true).limit(1).maybeSingle();
+    if(_sinRed()) return scanSalidaSinRed(c);
+    const {data:u,error:_eu}=await sb.from('stock_unidades').select('id,codigo,estado,producto_id,activo').ilike('codigo',_cesc(c)).eq('activo',true).limit(1).maybeSingle();
+    if(!u && _eu && OFF.activo() && OFF.esRed(_eu)) return scanSalidaSinRed(c);
     if(u){
       if(u.estado==='en_evento'){
         // La unidad todavía figura afuera: buscamos de qué remito y ofrecemos moverla
@@ -1033,7 +1187,7 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
         if(dec.mover){ await moverDesdeRemito(payload,1); }
         return;
       }
-      const _rs=await _rpcMov('stock_salida_unidad',{p_remito:r.id,p_unidad:u.id,p_detalle:'Salida — '+(r.evento||'remito')});
+      const _rs=await _rpcMov('stock_salida_unidad',{p_remito:r.id,p_unidad:u.id,p_detalle:'Salida — '+(r.evento||'remito')},{codigo:u.codigo,producto_id:u.producto_id});
       if(_rs && _rs.ok===false){
         if(_rs.motivo==='ya_en_este'){ aviso('Ya está en este remito: '+c); }
         else if(_rs.motivo==='afuera'){ aviso('Esa unidad acaba de salir en otro remito: '+c+'. Volvé a escanearla para moverla.'); }
@@ -1073,8 +1227,9 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
   };
 
   const devolverLinea=async(l)=>{
+    if(String(l.id).indexOf('q_')===0){ aviso('Esa salida todavía no se subió: se puede devolver cuando vuelva internet.'); return; }
     if(l.unidad_id){
-      const _rs=await _rpcMov('stock_devolver_linea',{p_linea:l.id,p_cantidad:null,p_detalle:'Devolución — '+(r.evento||'remito')});
+      const _rs=await _rpcMov('stock_devolver_linea',{p_linea:l.id,p_cantidad:null,p_detalle:'Devolución — '+(r.evento||'remito')},{unidad_id:l.unidad_id,codigo:l._u?l._u.codigo:''});
       if(_rs && _rs.ok===false && _rs.motivo!=='ya_devuelta') aviso('No se pudo devolver ('+_rs.motivo+')');
     } else {
       const restante=(Number(l.cantidad)||0)-(Number(l.cantidad_devuelta)||0);
@@ -1083,7 +1238,7 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
       if(!q||q<=0) return;
       const nuevaDev=Math.min((Number(l.cantidad_devuelta)||0)+q, Number(l.cantidad)||0);
       const completo=nuevaDev>=(Number(l.cantidad)||0);
-      const _rs=await _rpcMov('stock_devolver_linea',{p_linea:l.id,p_cantidad:q,p_detalle:'Devolución '+q+' u — '+(r.evento||'remito')});
+      const _rs=await _rpcMov('stock_devolver_linea',{p_linea:l.id,p_cantidad:q,p_detalle:'Devolución '+q+' u — '+(r.evento||'remito')},{nombre:l._p?l._p.nombre:''});
       if(_rs && _rs.ok===false) aviso('No se pudo devolver ('+_rs.motivo+')');
     }
     loadLineas();
@@ -1118,6 +1273,7 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
   };
 
   const quitarLinea=async(l)=>{
+    if(_soloConRed()) return;
     if(!confirm('¿Quitar este ítem del remito?')) return;
     await sb.from('stock_remito_lineas').delete().eq('id',l.id);
     if(l.unidad_id) await sb.from('stock_unidades').update({estado:'disponible'}).eq('id',l.unidad_id);
@@ -1125,12 +1281,14 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
   };
 
   const confirmarSalida=async()=>{
+    if(_soloConRed()) return;
     if(!lineas||!lineas.length){ alert('Agregá al menos un equipo antes de confirmar la salida.'); return; }
     if(!confirm('¿Confirmar salida del equipo para "'+(r.evento||'remito')+'"?')) return;
     await sb.from('stock_remitos').update({estado:'en_evento'}).eq('id',r.id);
     setR(prev=>{const n={...prev};n.estado='en_evento';return n;}); setModo('devolver'); if(showToast) showToast('Salida confirmada');
   };
   const descartarRemito=async()=>{
+    if(_soloConRed()) return;
     if(!confirm('¿Descartar este remito? Se borra junto con sus ítems y las unidades escaneadas vuelven a "disponible". No se puede deshacer.')) return;
     const us=(lineas||[]).filter(l=>l.unidad_id&&!l.devuelto).map(l=>l.unidad_id);
     if(us.length) await sb.from('stock_unidades').update({estado:'disponible'}).in('id',us);
@@ -1865,9 +2023,10 @@ function Shell({perfil,user}){
         <div className="brand"><img className="brandlogo" src="https://qnpcrhapvyynwvuljxze.supabase.co/storage/v1/object/public/gestion/branding/logo-stock.png" alt="Tabia'S Sound"/><div className="brandtxt"><span className="brandtitle">Control de Stock</span><span className="brandsub">Espectáculos en vivo</span></div></div>
         <div className="who">
           <div className="nm">{nombre}<small>{rolLabel(perfil.rol_stock)}</small></div>
-          <button className="icon-btn" title="Cerrar sesión" onClick={()=>sb.auth.signOut()}>⏻</button>
+          <button className="icon-btn" title="Cerrar sesión" onClick={async()=>{ const n=OFF.cola().length; if(n && !confirm('Hay '+n+' movimiento(s) sin subir de esta PC. Si cerrás sesión se van a subir con el próximo usuario que entre. ¿Cerrar igual?')) return; await OFF.borrarDatosLocales(); sb.auth.signOut(); }}>⏻</button>
         </div>
       </div>
+      {OFF.activo()&&<BarraSinConexion/>}
       <div className="nav">
         <button className={tab==='catalogo'?'active':''} onClick={()=>setTab('catalogo')}>Catálogo</button>
         <button className={tab==='remitos'?'active':''} onClick={()=>setTab('remitos')}>Remitos</button>
@@ -1887,6 +2046,41 @@ function Shell({perfil,user}){
   );
 }
 const rolLabel=r=>({admin:'Administrador',jefe_area:'Jefe de área',operador:'Operador'}[r]||'Stock');
+
+/* Barra del modo sin conexión: estado, movimientos sin subir, conflictos y área de esta PC. También sube la cola sola. */
+function BarraSinConexion(){
+  const [,setN]=useState(0); const [verConf,setVerConf]=useState(false); const [cat,setCat]=useState(null);
+  useEffect(()=>{
+    const f=()=>setN(x=>x+1); window.addEventListener('stock-off',f);
+    const sube=()=>{ OFF.subir(); };
+    window.addEventListener('online',sube);
+    OFF.guardarCatalogo(); OFF.catalogo().then(setCat);
+    const t1=setInterval(sube,20000), t2=setInterval(()=>{ if(!OFF.sinRed()) OFF.guardarCatalogo().then(()=>OFF.catalogo().then(setCat)); },30*60000);
+    setTimeout(sube,3000);
+    return ()=>{ window.removeEventListener('stock-off',f); window.removeEventListener('online',sube); clearInterval(t1); clearInterval(t2); };
+  },[]);
+  const sin=OFF.sinRed(), n=OFF.cola().length, conf=OFF.conflictos(), area=OFF.area();
+  const hm=t=>{ if(!t) return '—'; const d=new Date(t); return d.toLocaleDateString('es-AR',{day:'2-digit',month:'2-digit'})+' '+d.toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit'}); };
+  const bg=conf.length?'#B91C1C':(sin?'#C2410C':(n?'#B45309':'#15803D'));
+  const txt=sin?('Sin conexión · datos del '+hm(OFF.ultimoDato())+(n?(' · '+n+' movimiento'+(n===1?'':'s')+' sin subir'):'')):(n?((OFF.subiendo()?'Subiendo ':'Por subir: ')+n+' movimiento'+(n===1?'':'s')+'…'):'En línea · modo sin conexión listo'+(cat?(' (catálogo '+hm(cat.t)+')'):''));
+  const elegirArea=()=>{ const ops=Object.keys(OFF.AREAS_PC); const v=prompt('Área de esta PC (sin conexión solo saca equipos de su área):\n'+ops.map((o,i)=>(i+1)+') '+o+(o==='Iluminación'?' (+ Generadores y Accesorios)':'')).join('\n')+'\n0) Todas', String(Math.max(0,ops.indexOf(area)+1))); if(v===null) return; const i=parseInt(v,10); OFF.setArea(i>0&&ops[i-1]?ops[i-1]:''); };
+  return (
+    <div style={{background:bg,color:'#fff',fontSize:13,padding:'6px 14px',display:'flex',gap:10,alignItems:'center',flexWrap:'wrap'}}>
+      <span style={{fontWeight:600}}>{txt}</span>
+      {conf.length>0&&<button onClick={()=>setVerConf(v=>!v)} style={{background:'#fff',color:'#B91C1C',border:0,borderRadius:8,padding:'2px 10px',fontWeight:700,cursor:'pointer'}}>⚠ {conf.length} conflicto{conf.length===1?'':'s'}</button>}
+      <span style={{marginLeft:'auto',opacity:.9,cursor:'pointer'}} onClick={elegirArea} title="Cambiar el área de esta PC">Área de esta PC: <b>{area||'todas'}</b> ✎</span>
+      {verConf&&<div style={{flexBasis:'100%',background:'#fff',color:'#111',borderRadius:8,padding:10,marginTop:4}}>
+        <div style={{fontWeight:700,marginBottom:6}}>Movimientos que no se pudieron aplicar al volver internet</div>
+        {conf.map(c=>(<div key={c.args.p_op} style={{display:'flex',gap:8,alignItems:'center',borderTop:'1px solid #eee',padding:'6px 0'}}>
+          <div style={{flex:1}}>{c.fn==='stock_salida_unidad'?'Salida de '+((c.info&&c.info.codigo)||'unidad'):c.fn==='stock_salida_granel'?'Salida de '+((c.info&&c.info.nombre)||'granel')+' x'+c.args.p_cantidad:'Devolución '+((c.info&&(c.info.codigo||c.info.nombre))||'')}
+            {c.info&&c.info.evento?(' · '+c.info.evento):''} — <span style={{color:'#B91C1C'}}>{({afuera:'ya figuraba afuera en otro remito',ya_en_este:'ya estaba en este remito',remito_no_existe:'el remito ya no existe',linea_no_existe:'la línea ya no existe',no_existe:'la unidad no existe o está dada de baja'})[c.motivo]||c.motivo}</span>
+            <div style={{fontSize:12,color:'#666'}}>{hm(c.t)} · revisalo en el remito y cargalo a mano si corresponde</div></div>
+          <button onClick={()=>OFF.quitarConflicto(c.args.p_op)} style={{border:'1px solid #ccc',background:'#fff',borderRadius:8,padding:'2px 10px',cursor:'pointer'}}>Revisado</button>
+        </div>))}
+      </div>}
+    </div>
+  );
+}
 
 /* ====== CATALOGO ====== */
 function NuevoProducto({areas,onClose,onCreated}){
@@ -2524,11 +2718,19 @@ ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
   var root=document.getElementById('root');
   function showErr(m){ if(root){ root.style.background='#fff';
     root.innerHTML='<div style="padding:30px;font-family:system-ui;color:#b00"><h3>Se produjo un error al iniciar</h3><pre style="white-space:pre-wrap;font-size:13px">'+m+'</pre></div>'; } }
+  /* 16/12/2026: modo sin conexión — el service worker se instala solo en las PCs donde se activó (?offline=1) */
+  try{
+    if('serviceWorker' in navigator){
+      var _offOn=(localStorage.getItem('stock_offline')==='1' && !/[?&]offline=0/.test(location.search)) || /[?&]offline=1/.test(location.search);
+      if(_offOn){ navigator.serviceWorker.register('sw.js').catch(function(e){ console.warn('sw',e); }); }
+      else { navigator.serviceWorker.getRegistrations().then(function(rs){ rs.forEach(function(r){ var su=(r.active&&r.active.scriptURL)||(r.installing&&r.installing.scriptURL)||''; if(/\/sw\.js$/.test(su) && (r.scope.indexOf('/stock/')>=0 || /stock-tabiasound/.test(r.scope))) r.unregister(); }); }).catch(function(){}); }
+    }
+  }catch(e){}
   var libs=[
     {n:'React', g:'React', u:['https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js','https://unpkg.com/react@18.3.1/umd/react.production.min.js']},
     {n:'ReactDOM', g:'ReactDOM', u:['https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js','https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js']},
     {n:'Babel', g:'Babel', u:['https://cdn.jsdelivr.net/npm/@babel/standalone@7.24.7/babel.min.js','https://unpkg.com/@babel/standalone@7.24.7/babel.min.js']},
-    {n:'Supabase', g:'supabase', u:['https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2','https://unpkg.com/@supabase/supabase-js@2/dist/umd/supabase.js']}
+    {n:'Supabase', g:'supabase', u:['https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.1/dist/umd/supabase.js','https://unpkg.com/@supabase/supabase-js@2.120.1/dist/umd/supabase.js']}
   ];
   function loadOne(lib,done){
     var i=0;
