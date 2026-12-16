@@ -395,7 +395,7 @@ const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON, {global:{fetch:fun
    - cada PC tiene un área: sin internet solo saca equipos de su área (Iluminación incluye Generadores y Accesorios). */
 const OFF=(function(){
   const K=k=>'stock_off_'+k;
-  try{ const q=new URLSearchParams(location.search); if(q.get('offline')==='1') localStorage.setItem('stock_offline','1'); if(q.get('offline')==='0'){ localStorage.removeItem('stock_offline'); } }catch(e){}
+  try{ const q=new URLSearchParams(location.search); if(q.get('offline')==='1') localStorage.setItem('stock_offline','1'); if(q.get('offline')==='0'){ let pend=[]; try{ pend=JSON.parse(localStorage.getItem('stock_off_cola')||'[]'); }catch(_e){} if(pend.length){ setTimeout(function(){ alert('No se apagó el modo sin conexión: esta PC tiene '+pend.length+' movimiento(s) sin subir. Cuando se suban (barra verde, 0 sin subir) volvé a intentarlo.'); },500); } else localStorage.removeItem('stock_offline'); } }catch(e){}
   const activo=()=>{ try{ return localStorage.getItem('stock_offline')==='1'; }catch(e){ return false; } };
   let sinRed=false; let catMem=null; let subiendo=false;
   const emit=()=>{ try{ window.dispatchEvent(new Event('stock-off')); }catch(e){} };
@@ -425,8 +425,9 @@ const OFF=(function(){
   async function guardarCatalogo(){
     if(!activo()) return;
     try{
-      const all=async(tabla,cols)=>{ let out=[],d=0; for(;;){ const {data,error}=await sb.from(tabla).select(cols).range(d,d+999); if(error) throw error; out=out.concat(data||[]); if(!data||data.length<1000) break; d+=1000; } return out; };
+      const all=async(tabla,cols)=>{ let out=[],d=0; for(;;){ const {data,error}=await sb.from(tabla).select(cols).order('id').range(d,d+999); if(error) throw error; out=out.concat(data||[]); if(!data||data.length<1000) break; d+=1000; } return out; };
       const [un,pr,ar]=await Promise.all([all('stock_unidades','id,codigo,estado,producto_id,activo'), all('stock_productos','id,nombre,codigo_granel,codigo_producto,cantidad_total,area_id'), all('stock_areas','id,nombre')]);
+      if(sinRed) return;   // si alguna página vino de la copia guardada, no se pisa el catálogo con datos viejos y fecha nueva
       catMem={t:Date.now(),un,pr,ar};
       if(window.caches){ const c=await caches.open('stock-local-v1'); await c.put(new Request('./__stock_catalogo'), new Response(JSON.stringify(catMem))); }
       emit();
@@ -438,7 +439,7 @@ const OFF=(function(){
     return null;
   }
   // ---- área de la PC ----
-  const AREAS_PC={'Sonido':['Sonido'],'Iluminación':['Iluminación','Generadores','General/Accesorios'],'Pantallas LED/Video':['Pantallas LED/Video'],'Sistemas Inalámbricos':['Sistemas Inalámbricos']};
+  const AREAS_PC={'Sonido':['Sonido'],'Iluminación':['Iluminación','Generadores','General/Accesorios'],'Pantallas LED/Video':['Pantallas LED/Video','Tarimas y Escenarios'],'Sistemas Inalámbricos':['Sistemas Inalámbricos']};
   const area=()=>{ try{ return localStorage.getItem(K('area'))||''; }catch(e){ return ''; } };
   const setArea=a=>{ try{ if(a) localStorage.setItem(K('area'),a); else localStorage.removeItem(K('area')); }catch(e){} emit(); };
   function areaPermitida(prod,cat){
@@ -450,21 +451,32 @@ const OFF=(function(){
   const leer=k=>{ try{ return JSON.parse(localStorage.getItem(K(k))||'[]'); }catch(e){ return []; } };
   const escribir=(k,a)=>{ try{ localStorage.setItem(K(k),JSON.stringify(a)); }catch(e){} emit(); };
   const cola=()=>leer('cola'); const conflictos=()=>leer('conflictos');
-  function encolar(fn,args,info){ const a=cola(); a.push({fn:fn,args:args,info:info||{},t:Date.now()}); escribir('cola',a); }
+  const ENCOLABLES=['stock_salida_unidad','stock_salida_granel','stock_devolver_linea'];
+  const encolable=fn=>ENCOLABLES.indexOf(fn)>=0;
+  function encolar(fn,args,info){ if(!encolable(fn)) return false; const a=cola(); a.push({fn:fn,args:args,info:info||{},t:Date.now()}); escribir('cola',a); return true; }
   function quitarConflicto(op){ escribir('conflictos',conflictos().filter(x=>x.args.p_op!==op)); }
+  // corta (y reintenta más tarde) ante sesión vencida, clave no aceptada o servidor caído: eso no es un conflicto del movimiento
+  const esTransitorio=r=>{ const e=r.error||{}; const st=Number(r.status)||0; const code=String(e.code||''); return st===0||st===401||st===403&&/jwt|token|key/i.test(e.message||'')||st>=500||/^PGRST30/.test(code)||code==='PGRST002'||esRed(e)||/jwt|token/i.test(e.message||''); };
   async function subir(){
     if(subiendo||!cola().length) return;
-    subiendo=true; emit();
+    // con varias pestañas abiertas sube una sola (las demás esperan su turno y encuentran la cola vacía)
+    if(navigator.locks&&navigator.locks.request) return navigator.locks.request('stock-subir',function(){ return subirAhora(); });
+    return subirAhora();
+  }
+  async function subirAhora(){
+    if(subiendo||!cola().length) return;
+    subiendo=true; emit(); let subioAlgo=false;
     try{
       const s=await sb.auth.getSession(); if(!s||!s.data||!s.data.session) return;   // sin sesión válida no se sube: queda esperando
       for(;;){
         const q=cola(); if(!q.length) break; const op=q[0]; let res;
-        try{ const r=await sb.rpc(op.fn,op.args); if(r.error){ if(esRed(r.error)||/jwt|token/i.test(r.error.message||'')) break; res={ok:false,motivo:r.error.message}; } else res=r.data||{}; }
+        try{ const r=await sb.rpc(op.fn,op.args); if(r.error){ if(esTransitorio(r)) break; res={ok:false,motivo:r.error.message}; } else res=r.data||{}; }
         catch(e){ break; }
-        escribir('cola',cola().filter(x=>x.args.p_op!==op.args.p_op));
+        escribir('cola',cola().filter(x=>x.args.p_op!==op.args.p_op)); subioAlgo=true;
         if(res && res.ok===false && res.motivo!=='ya_devuelta'){ const cf=conflictos(); cf.push(Object.assign({},op,{motivo:res.motivo,en:Date.now()})); escribir('conflictos',cf); }
       }
     } finally { subiendo=false; emit(); }
+    if(subioAlgo && !cola().length) guardarCatalogo();   // catálogo al día después de subir
   }
   // efecto de la cola sobre las líneas de un remito (para verlas en pantalla antes de subir)
   function aplicarCola(remitoId,lineas){
@@ -488,7 +500,7 @@ const OFF=(function(){
   const guardarPerfil=(user,perfil)=>{ if(!activo()) return; try{ localStorage.setItem(K('perfil'),JSON.stringify({user:{id:user.id,email:user.email},perfil:perfil,t:Date.now()})); }catch(e){} };
   const perfilGuardado=()=>{ try{ const o=JSON.parse(localStorage.getItem(K('perfil'))||'null'); if(!o) return null; if(Date.now()-o.t>72*3600*1000) return null; return o; }catch(e){ return null; } };
   async function borrarDatosLocales(){ try{ if(window.caches){ await caches.delete('stock-datos-v1'); await caches.delete('stock-local-v1'); } localStorage.removeItem(K('perfil')); localStorage.removeItem(K('ultimo_dato')); catMem=null; }catch(e){} }
-  return {activo,fetchOff,sinRed:()=>sinRed,esRed,guardarCatalogo,catalogo,area,setArea,AREAS_PC,areaPermitida,cola,conflictos,encolar,quitarConflicto,subir,aplicarCola,estadoUnidad,ultimoDato,guardarPerfil,perfilGuardado,borrarDatosLocales,subiendo:()=>subiendo};
+  return {activo,fetchOff,sinRed:()=>sinRed,esRed,guardarCatalogo,catalogo,area,setArea,AREAS_PC,areaPermitida,cola,conflictos,encolar,encolable,quitarConflicto,subir,aplicarCola,estadoUnidad,ultimoDato,guardarPerfil,perfilGuardado,borrarDatosLocales,subiendo:()=>subiendo};
 })();
 
 const PAGE_SIZE = 24;
@@ -1069,7 +1081,7 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
     setLineas(out);
   },[r.id]);
   useEffect(()=>{ if(!OFF.activo()) return; const f=()=>{ if(!OFF.cola().length) loadLineas(); }; window.addEventListener('stock-off',f); return ()=>window.removeEventListener('stock-off',f); },[loadLineas]);
-  useEffect(()=>{ loadLineas(); },[loadLineas]); useEffect(()=>{ (async()=>{ const {data}=await sb.rpc('remito_esperado',{p_remito_id:r.id}); setEsperado(data||[]); })(); },[r.id, espRefresh]); useEffect(()=>{ (async()=>{ const {data}=await sb.rpc('remito_novedades',{p_remito_id:r.id}); setNovs(data||[]); })(); },[r.id]); async function _espSet(pid,val){ const c=parseFloat(val)||0; await sb.rpc('remito_esperado_upsert',{p_remito_id:r.id,p_producto_id:pid,p_cantidad:c}); setEspRefresh(x=>x+1); } async function _espDel(pid){ if(!confirm('¿Quitar este ítem de lo que hay que preparar?')) return; await sb.rpc('remito_esperado_quitar',{p_remito_id:r.id,p_producto_id:pid}); setEspRefresh(x=>x+1); } async function _espBuscar(q){ setEspQ(q); if(!q||q.length<2){ setEspRes([]); return; } const {data}=await sb.from('stock_productos').select('id,nombre').ilike('nombre','%'+q+'%').not('archivado','is',true).order('nombre').limit(15); setEspRes(data||[]); } async function _espAdd(p){ const ex=(esperado||[]).find(x=>x.producto_id===p.id); const c=(ex?ex.esperada:0)+1; await sb.rpc('remito_esperado_upsert',{p_remito_id:r.id,p_producto_id:p.id,p_cantidad:c}); setEspQ(''); setEspRes([]); setEspRefresh(x=>x+1); }
+  useEffect(()=>{ loadLineas(); },[loadLineas]); useEffect(()=>{ (async()=>{ const {data}=await sb.rpc('remito_esperado',{p_remito_id:r.id}); setEsperado(data||[]); })(); },[r.id, espRefresh]); useEffect(()=>{ (async()=>{ const {data}=await sb.rpc('remito_novedades',{p_remito_id:r.id}); setNovs(data||[]); })(); },[r.id]); async function _espSet(pid,val){ if(_soloConRed()) return; const c=parseFloat(val)||0; await sb.rpc('remito_esperado_upsert',{p_remito_id:r.id,p_producto_id:pid,p_cantidad:c}); setEspRefresh(x=>x+1); } async function _espDel(pid){ if(_soloConRed()) return; if(!confirm('¿Quitar este ítem de lo que hay que preparar?')) return; await sb.rpc('remito_esperado_quitar',{p_remito_id:r.id,p_producto_id:pid}); setEspRefresh(x=>x+1); } async function _espBuscar(q){ setEspQ(q); if(!q||q.length<2){ setEspRes([]); return; } const {data}=await sb.from('stock_productos').select('id,nombre').ilike('nombre','%'+q+'%').not('archivado','is',true).order('nombre').limit(15); setEspRes(data||[]); } async function _espAdd(p){ if(_soloConRed()) return; const ex=(esperado||[]).find(x=>x.producto_id===p.id); const c=(ex?ex.esperada:0)+1; await sb.rpc('remito_esperado_upsert',{p_remito_id:r.id,p_producto_id:p.id,p_cantidad:c}); setEspQ(''); setEspRes([]); setEspRefresh(x=>x+1); }
 
   /* 16/12/2026: salidas/devoluciones/movimientos se graban en UNA operación en la base (antes 2-6 escrituras sueltas). */
   const _opId=()=>{ try{ return crypto.randomUUID(); }catch(e){ return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g,function(ch){const r=Math.random()*16|0;return (ch==='x'?r:(r&0x3|0x8)).toString(16);}); } };
@@ -1077,12 +1089,12 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
     const full=Object.assign({p_empresa:EMPRESA_ID,p_op:_opId()},args);
     const {data,error}=await sb.rpc(fn,full);
     if(error){
-      if(OFF.activo() && OFF.esRed(error)){ OFF.encolar(fn,full,Object.assign({evento:r.evento||''},info||{})); return {ok:true,encolado:true}; }   // sin internet: queda en la cola y se sube sola
+      if(OFF.activo() && OFF.esRed(error) && OFF.encolable(fn)){ OFF.encolar(fn,full,Object.assign({evento:r.evento||''},info||{})); return {ok:true,encolado:true}; }   // sin internet: queda en la cola y se sube sola
       aviso('No se pudo grabar: '+error.message); return null;
     }
     return data||{};
   };
-  const _sinRed=()=>OFF.activo()&&OFF.sinRed();
+  const _sinRed=()=>OFF.activo()&&(OFF.sinRed()||navigator.onLine===false);
   const _soloConRed=()=>{ if(_sinRed()){ alert('Sin conexión: esto se puede hacer cuando vuelva internet. Mientras tanto podés seguir escaneando salidas y devoluciones.'); return true; } return false; };
   const logHist=async(o)=>{ await sb.from('stock_historial').insert({empresa_id:EMPRESA_ID,unidad_id:o.unidad_id||null,producto_id:o.producto_id||null,remito_id:r.id,accion:o.accion,detalle:o.detalle||null,usuario_id:userId}); };
   const refocus=()=>{ if(inputRef.current) inputRef.current.focus(); };
@@ -1272,7 +1284,9 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
     if(showToast) showToast('Lote procesado: '+codigos.length+' código(s)');
   };
 
+  const _esPend=l=>{ if(l&&String(l.id).indexOf('q_')===0){ alert('Este ítem todavía no se subió a la base. Esperá a que se suba (barra verde) y después lo podés modificar.'); return true; } return false; };
   const quitarLinea=async(l)=>{
+    if(_esPend(l)) return;
     if(_soloConRed()) return;
     if(!confirm('¿Quitar este ítem del remito?')) return;
     await sb.from('stock_remito_lineas').delete().eq('id',l.id);
@@ -1309,14 +1323,17 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
   };
 
   const marcarPreparado=async()=>{
-    await sb.from('stock_remitos').update({estado:'preparado'}).eq('id',r.id);
+    if(_soloConRed()) return;
+    const {error:_e}=await sb.from('stock_remitos').update({estado:'preparado'}).eq('id',r.id); if(_e){ alert('No se pudo grabar: '+_e.message); return; }
     setR(prev=>({...prev,estado:'preparado'})); if(showToast) showToast('Remito marcado como preparado');
   };
   const volverPreparacion=async()=>{
-    await sb.from('stock_remitos').update({estado:'pendiente'}).eq('id',r.id);
+    if(_soloConRed()) return;
+    const {error:_e}=await sb.from('stock_remitos').update({estado:'pendiente'}).eq('id',r.id); if(_e){ alert('No se pudo grabar: '+_e.message); return; }
     setR(prev=>({...prev,estado:'pendiente'})); if(showToast) showToast('Volvió a preparación');
   };
   const reabrirRemito=async()=>{
+    if(_soloConRed()) return;
     if(!confirm('¿Reabrir este remito? Vuelve a quedar activo (En preparación) para seguir trabajándolo. Los equipos que ya estaban cargados siguen igual.')) return;
     const upd={estado:'pendiente'};
     try{
@@ -1325,29 +1342,32 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
         if(_ev && _ev.data){ const _d=_ev.data; const _desde=_d.fecha_montaje||_d.fecha_evento; const _hasta=_d.fecha_desmontaje||_d.fecha_evento_fin||_d.fecha_evento||_desde; if(_desde) upd.fecha_desde=_desde; if(_hasta) upd.fecha_hasta=_hasta; }
       }
     }catch(_e){}
-    await sb.from('stock_remitos').update(upd).eq('id',r.id);
+    const {error:_e}=await sb.from('stock_remitos').update(upd).eq('id',r.id); if(_e){ alert('No se pudo grabar: '+_e.message); return; }
     setR(prev=>({...prev,...upd})); if(showToast) showToast(upd.fecha_desde?'Remito reabierto · fecha actualizada al evento':'Remito reabierto');
   };
 
   const editarFechasRemito=async()=>{
+    if(_soloConRed()) return;
     const _f=(x)=>x?String(x).slice(0,10):'';
     const _d1=prompt('Fecha DESDE (AAAA-MM-DD):', _f(r.fecha_desde)); if(_d1===null) return;
     const _d2=prompt('Fecha HASTA (AAAA-MM-DD):', _f(r.fecha_hasta||_d1)); if(_d2===null) return;
     const _ok=(x)=>/^\d{4}-\d{2}-\d{2}$/.test(x);
     if(!_ok(_d1)||!_ok(_d2)){ alert('Formato inválido. Usá AAAA-MM-DD, por ejemplo 2026-11-27.'); return; }
-    await sb.from('stock_remitos').update({fecha_desde:_d1,fecha_hasta:_d2}).eq('id',r.id);
+    const {error:_e}=await sb.from('stock_remitos').update({fecha_desde:_d1,fecha_hasta:_d2}).eq('id',r.id); if(_e){ alert('No se pudo grabar: '+_e.message); return; }
     setR(prev=>({...prev,fecha_desde:_d1,fecha_hasta:_d2})); if(showToast) showToast('Fechas actualizadas');
   };
 
   const cerrarRemito=async()=>{
+    if(_soloConRed()) return;
     const pend=(lineas||[]).filter(l=>!l.devuelto).length;
     const nuevo = pend>0 ? 'incompleto' : 'cerrado';
     if(pend>0 && !confirm('Faltan '+pend+' ítem(s) por devolver. Se va a cerrar como INCOMPLETO hasta que los resuelvas (Devuelto / Perdido). ¿Continuar?')) return;
-    await sb.from('stock_remitos').update({estado:nuevo}).eq('id',r.id);
+    const {error:_e}=await sb.from('stock_remitos').update({estado:nuevo}).eq('id',r.id); if(_e){ alert('No se pudo grabar: '+_e.message); return; }
     setR(prev=>{const n={...prev};n.estado=nuevo;return n;}); if(showToast) showToast(pend>0?'Cerrado como incompleto':'Remito cerrado');
   };
 
   const resolverLinea=async(l,tipo)=>{
+    if(_esPend(l)||_soloConRed()) return;
     const estadoUnidad = tipo==='perdido' ? 'perdido' : 'disponible';
     if(!l.unidad_id && tipo==='perdido'){
       const _rest=(Number(l.cantidad)||0)-(Number(l.cantidad_devuelta)||0);
