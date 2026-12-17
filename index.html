@@ -497,7 +497,7 @@ const OFF=(function(){
   }
   const ultimoDato=()=>{ try{ return Number(localStorage.getItem(K('ultimo_dato'))||0); }catch(e){ return 0; } };
   // perfil guardado para entrar sin internet (vence a las 72 h sin conectarse)
-  const guardarPerfil=(user,perfil)=>{ if(!activo()) return; try{ localStorage.setItem(K('perfil'),JSON.stringify({user:{id:user.id,email:user.email},perfil:perfil,t:Date.now()})); }catch(e){} };
+  const guardarPerfil=(user,perfil)=>{ if(!activo()) return; try{ const o=JSON.parse(localStorage.getItem(K('perfil'))||'null'); if(o&&o.user&&o.user.id!==user.id&&window.caches) caches.delete('stock-datos-v1'); }catch(e){} /* otro usuario en esta PC: no ve las copias del anterior */ try{ localStorage.setItem(K('perfil'),JSON.stringify({user:{id:user.id,email:user.email},perfil:perfil,t:Date.now()})); }catch(e){} };
   const perfilGuardado=()=>{ try{ const o=JSON.parse(localStorage.getItem(K('perfil'))||'null'); if(!o) return null; if(Date.now()-o.t>72*3600*1000) return null; return o; }catch(e){ return null; } };
   async function borrarDatosLocales(){ try{ if(window.caches){ await caches.delete('stock-datos-v1'); await caches.delete('stock-local-v1'); } localStorage.removeItem(K('perfil')); localStorage.removeItem(K('ultimo_dato')); catMem=null; }catch(e){} }
   return {activo,fetchOff,sinRed:()=>sinRed,esRed,guardarCatalogo,catalogo,area,setArea,AREAS_PC,areaPermitida,cola,conflictos,encolar,encolable,quitarConflicto,subir,aplicarCola,estadoUnidad,ultimoDato,guardarPerfil,perfilGuardado,borrarDatosLocales,subiendo:()=>subiendo};
