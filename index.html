@@ -814,7 +814,10 @@ function LabelPrint({code,onClose}){
 }
 
 /* ====== REMITO IMPRIMIBLE ====== */
-function RemitoPrint({r,lineas,onClose}){
+// Texto que la base usaba como marca de "remito automático" (hoy es la columna es_automatico): nunca se muestra ni se imprime.
+const OBS_AUTO='Creado automáticamente: material de secciones con título propio del presupuesto';
+const obsVisible=r=>(r&&r.observacion&&r.observacion!==OBS_AUTO)?r.observacion:'';
+function RemitoPrint({r,lineas,extras,onClose}){
   const num = r.numero!=null ? ('R-'+String(r.numero).padStart(6,'0')) : ('R-'+String(r.id||'').slice(0,8));
   const ls = lineas||[];
   const fEmis = r.creado_en?fechaCorta(r.creado_en):'';
@@ -828,10 +831,11 @@ function RemitoPrint({r,lineas,onClose}){
     const dev=!!l.devuelto;
     const serial=!!l.unidad_id;
     const key=nombre+'|'+(dev?'D':'')+'|'+(serial?'S':('G:'+((l._p&&l._p.codigo_granel)||'')));
-    if(_gidx[key]==null){ _gidx[key]=grupos.length; grupos.push({nombre:nombre,dev:dev,serial:serial,cant:0,codes:[],granel:((l._p&&l._p.codigo_granel)||'')}); }
+    if(_gidx[key]==null){ _gidx[key]=grupos.length; grupos.push({nombre:nombre,dev:dev,serial:serial,cant:0,codes:[],granel:((l._p&&l._p.codigo_granel)||''),notas:[]}); }
     const g=grupos[_gidx[key]];
     if(serial){ g.cant+=1; const cc=l._u?l._u.codigo:''; if(cc) g.codes.push(cc); }
     else { g.cant+=Number(l.cantidad||1); }
+    if(l.nota){ g.notas.push({cod:serial?((l._u&&l._u.codigo)||''):'',t:l.nota}); }   // nota por ítem (en series, por unidad)
   });
   grupos.forEach(function(g){ g.codes.sort(function(a,b){return String(a).localeCompare(String(b),'es',{numeric:true});}); });
   const cont = (
@@ -873,11 +877,22 @@ function RemitoPrint({r,lineas,onClose}){
               {grupos.length===0 && <tr><td colSpan={3} style={{textAlign:'center',color:'#888'}}>Sin ítems cargados</td></tr>}
               {grupos.map(function(g,i){
                 const cod = !mostrarCodigos ? '' : (g.serial ? g.codes.join(', ') : g.granel);
-                return <tr key={i}><td style={{textAlign:'center'}}>{g.cant}</td><td>{g.nombre}{g.dev?' (devuelto)':''}</td><td className="rmono" style={{whiteSpace:'normal',wordBreak:'break-word'}}>{cod}</td></tr>;
+                return <React.Fragment key={i}><tr><td style={{textAlign:'center'}}>{g.cant}</td><td>{g.nombre}{g.dev?' (devuelto)':''}</td><td className="rmono" style={{whiteSpace:'normal',wordBreak:'break-word'}}>{cod}</td></tr>
+                  {g.notas.length>0&&<tr><td></td><td colSpan={2} style={{fontSize:'0.85em',fontStyle:'italic',color:'#444'}}>{g.notas.map(function(n,j){ return <div key={j}>{'Nota'+(n.cod?(' ('+n.cod+')'):'')+': '+n.t}</div>; })}</td></tr>}
+                </React.Fragment>;
               })}
             </tbody>
           </table>
-          {r.observacion&&<div className="obs"><span className="dl">Observaciones:</span> {r.observacion}</div>}
+          {(extras||[]).length>0&&<React.Fragment>
+            <div style={{fontWeight:700,margin:'14px 0 4px'}}>Material extra</div>
+            <table className="rtab">
+              <thead><tr><th style={{width:'12%'}}>Cant.</th><th>Descripción</th></tr></thead>
+              <tbody>
+                {(extras||[]).map(function(x){ const dv=Number(x.cantidad_devuelta)||0, pd=Number(x.cantidad_perdida)||0; const est=(dv+pd>=x.cantidad)?(pd>0?(dv>0?' (devuelto '+dv+', perdido '+pd+')':' (perdido)'):' (devuelto)'):((dv+pd)>0?(' (devuelto '+dv+(pd?', perdido '+pd:'')+')'):''); return <tr key={x.id}><td style={{textAlign:'center'}}>{x.cantidad}</td><td>{x.descripcion}{est}</td></tr>; })}
+              </tbody>
+            </table>
+          </React.Fragment>}
+          {obsVisible(r)&&<div className="obs"><span className="dl">Observaciones:</span> {obsVisible(r)}</div>}
           <div className="firmas">
             <div className="fbox"><div className="fl"></div><div className="fc">Entregó — Tabia'S Sound</div></div>
             <div className="fbox"><div className="fl"></div><div className="fc">Recibí conforme — Firma y aclaración del cliente</div></div>
@@ -1050,7 +1065,12 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
   const [gAbiertos,setGAbiertos]=useState({}); // grupos de series desplegados en el armado
   const [subiendoAdj,setSubiendoAdj]=useState(false);
   const [editH,setEditH]=useState(false);
-  const [hd,setHd]=useState({evento:'',cliente:'',direccion:'',desde:'',hasta:''});
+  const [hd,setHd]=useState({evento:'',cliente:'',direccion:'',desde:'',hasta:'',obs:''});
+  const [notaOk,setNotaOk]=useState(true);      // false si la base todavía no tiene la columna "nota" (migración 17/12 sin aplicar)
+  const [extras,setExtras]=useState([]);        // Material extra (no es de Tabia'S Sound): siempre vuelve al depósito
+  const [extraOk,setExtraOk]=useState(true);    // false si la base todavía no tiene la tabla stock_remito_extra
+  const [exForm,setExForm]=useState(null);      // {id?,descripcion,cantidad,de_quien,nota} alta/edición en curso
+  const [exBusy,setExBusy]=useState(false);     // protección contra doble clic
   const [reubic,setReubic]=useState(null);   // {tipo,code,u,p,lineaX,remitoX,maxQty,futuro,masRemitos}
   const [reubicQty,setReubicQty]=useState('1');
   const reubicResolver=useRef(null);         // resuelve la decisión del cartel (pausa la cola de escaneo)
@@ -1063,9 +1083,14 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
 
   useEffect(()=>{ sb.auth.getUser().then(({data})=>setUserId(data.user?data.user.id:null)); },[]);
   const loadLineas=useCallback(async()=>{
-    const {data:ls}=await sb.from('stock_remito_lineas')
-      .select('id,cantidad,cantidad_devuelta,devuelto,fecha_salida,fecha_devolucion,unidad_id,producto_id')
+    const _COLS='id,cantidad,cantidad_devuelta,devuelto,fecha_salida,fecha_devolucion,unidad_id,producto_id';
+    let {data:ls,error:_el}=await sb.from('stock_remito_lineas')
+      .select(_COLS+',nota')
       .eq('remito_id',r.id).order('fecha_salida',{ascending:true,nullsFirst:true});
+    if(_el && /nota/i.test(String(_el.message||''))){   // base sin la columna nota todavía: se sigue como antes
+      setNotaOk(false);
+      ({data:ls}=await sb.from('stock_remito_lineas').select(_COLS).eq('remito_id',r.id).order('fecha_salida',{ascending:true,nullsFirst:true}));
+    }
     const lns=ls||[];
     const uids=[...new Set(lns.filter(l=>l.unidad_id).map(l=>l.unidad_id))];
     const pids=[...new Set(lns.filter(l=>l.producto_id).map(l=>l.producto_id))];
@@ -1081,6 +1106,12 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
     setLineas(out);
   },[r.id]);
   useEffect(()=>{ if(!OFF.activo()) return; const f=()=>{ if(!OFF.cola().length) loadLineas(); }; window.addEventListener('stock-off',f); return ()=>window.removeEventListener('stock-off',f); },[loadLineas]);
+  const loadExtras=useCallback(async()=>{
+    const {data,error}=await sb.from('stock_remito_extra').select('id,descripcion,cantidad,cantidad_devuelta,cantidad_perdida,de_quien,nota,creado_en').eq('remito_id',r.id).order('creado_en',{ascending:true});
+    if(error){ if(/stock_remito_extra|relation|schema cache/i.test(String(error.message||''))){ setExtraOk(false); setExtras([]); } return; }   // sin red y sin copia: se deja lo que había
+    setExtraOk(true); setExtras(data||[]);
+  },[r.id]);
+  useEffect(()=>{ loadExtras(); },[loadExtras]);
   useEffect(()=>{ loadLineas(); },[loadLineas]); useEffect(()=>{ (async()=>{ const {data}=await sb.rpc('remito_esperado',{p_remito_id:r.id}); setEsperado(data||[]); })(); },[r.id, espRefresh]); useEffect(()=>{ (async()=>{ const {data}=await sb.rpc('remito_novedades',{p_remito_id:r.id}); setNovs(data||[]); })(); },[r.id]); async function _espSet(pid,val){ if(_soloConRed()) return; const c=parseFloat(val)||0; await sb.rpc('remito_esperado_upsert',{p_remito_id:r.id,p_producto_id:pid,p_cantidad:c}); setEspRefresh(x=>x+1); } async function _espDel(pid){ if(_soloConRed()) return; if(!confirm('¿Quitar este ítem de lo que hay que preparar?')) return; await sb.rpc('remito_esperado_quitar',{p_remito_id:r.id,p_producto_id:pid}); setEspRefresh(x=>x+1); } async function _espBuscar(q){ setEspQ(q); if(!q||q.length<2){ setEspRes([]); return; } const {data}=await sb.from('stock_productos').select('id,nombre').ilike('nombre','%'+q+'%').not('archivado','is',true).order('nombre').limit(15); setEspRes(data||[]); } async function _espAdd(p){ if(_soloConRed()) return; const ex=(esperado||[]).find(x=>x.producto_id===p.id); const c=(ex?ex.esperada:0)+1; await sb.rpc('remito_esperado_upsert',{p_remito_id:r.id,p_producto_id:p.id,p_cantidad:c}); setEspQ(''); setEspRes([]); setEspRefresh(x=>x+1); }
 
   /* 16/12/2026: salidas/devoluciones/movimientos se graban en UNA operación en la base (antes 2-6 escrituras sueltas). */
@@ -1110,10 +1141,14 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
     if(rx.fecha_hasta && String(rx.fecha_hasta).slice(0,10)>hoy) return true;
     return false;
   };
+  // Pendientes = ítems propios sin devolver + material extra con algo sin devolver/perder. TODOS los caminos que cierran el remito usan esto.
+  const _exPend=x=>Math.max((Number(x.cantidad)||0)-(Number(x.cantidad_devuelta)||0)-(Number(x.cantidad_perdida)||0),0);
+  const pendientesTotales=(sinLineaId)=>(lineas||[]).filter(l=>l.id!==sinLineaId && !l.devuelto).length + (extras||[]).filter(x=>_exPend(x)>0).length;
   // Si el remito de origen quedó sin pendientes y estaba incompleto/cerrado, pasa a cerrado (igual que el resto de la app)
   const maybeCerrar=async(remId)=>{
     const {data:ls}=await sb.from('stock_remito_lineas').select('devuelto').eq('remito_id',remId);
-    const restantes=(ls||[]).filter(x=>!x.devuelto).length;
+    const {data:xs}=await sb.from('stock_remito_extra').select('cantidad,cantidad_devuelta,cantidad_perdida').eq('remito_id',remId);   // si la tabla no existe: xs=null → 0
+    const restantes=(ls||[]).filter(x=>!x.devuelto).length + (xs||[]).filter(x=>_exPend(x)>0).length;
     const {data:rr}=await sb.from('stock_remitos').select('estado').eq('id',remId).maybeSingle();
     if(restantes===0 && rr && (rr.estado==='incompleto'||rr.estado==='cerrado')){
       await sb.from('stock_remitos').update({estado:'cerrado'}).eq('id',remId);
@@ -1296,13 +1331,20 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
 
   const confirmarSalida=async()=>{
     if(_soloConRed()) return;
-    if(!lineas||!lineas.length){ alert('Agregá al menos un equipo antes de confirmar la salida.'); return; }
+    if((!lineas||!lineas.length) && !(extras||[]).length){ alert('Agregá al menos un equipo (o material extra) antes de confirmar la salida.'); return; }
     if(!confirm('¿Confirmar salida del equipo para "'+(r.evento||'remito')+'"?')) return;
     await sb.from('stock_remitos').update({estado:'en_evento'}).eq('id',r.id);
     setR(prev=>{const n={...prev};n.estado='en_evento';return n;}); setModo('devolver'); if(showToast) showToast('Salida confirmada');
   };
   const descartarRemito=async()=>{
     if(_soloConRed()) return;
+    if((extras||[]).length){
+      const conDev=(extras||[]).some(x=>((Number(x.cantidad_devuelta)||0)+(Number(x.cantidad_perdida)||0))>0);
+      alert(conDev
+        ? 'Este remito tiene Material extra con devoluciones registradas: no se puede descartar (queda como registro de lo que entró y salió).'
+        : 'Este remito tiene Material extra cargado. Quitalo primero (botón Quitar de cada uno) y después lo podés descartar.');
+      return;
+    }
     if(!confirm('¿Descartar este remito? Se borra junto con sus ítems y las unidades escaneadas vuelven a "disponible". No se puede deshacer.')) return;
     const us=(lineas||[]).filter(l=>l.unidad_id&&!l.devuelto).map(l=>l.unidad_id);
     if(us.length) await sb.from('stock_unidades').update({estado:'disponible'}).in('id',us);
@@ -1314,9 +1356,12 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
   const subirAdjunto=async(file)=>{ if(!file) return; setSubiendoAdj(true); const ext=(file.name.split('.').pop()||'bin').toLowerCase(); const path='remitos/'+r.id+'/'+Date.now()+'.'+ext; const up=await sb.storage.from('productos').upload(path,file,{upsert:true,cacheControl:'3600'}); if(up.error){ setSubiendoAdj(false); alert('No se pudo subir el archivo ('+up.error.message+')'); return; } const pu=sb.storage.from('productos').getPublicUrl(path); const url=pu.data.publicUrl; const ins=await sb.from('stock_remito_adjuntos').insert({remito_id:r.id,url:url,nombre:file.name,path:path}); if(ins.error){ setSubiendoAdj(false); alert('No se pudo guardar el adjunto ('+ins.error.message+')'); return; } await cargarAdjuntos(); setSubiendoAdj(false); };
   const quitarAdjunto=async(adjId)=>{ if(!confirm('¿Quitar este archivo adjunto?')) return; const del=await sb.from('stock_remito_adjuntos').delete().eq('id',adjId); if(del&&del.error){ alert('No se pudo quitar ('+del.error.message+')'); return; } await cargarAdjuntos(); };
 
-  const abrirEdit=()=>{ setHd({evento:r.evento||'',cliente:r.cliente||'',direccion:r.direccion||'',desde:r.fecha_desde||'',hasta:r.fecha_hasta||''}); setEditH(true); };
+  const abrirEdit=()=>{ setHd({evento:r.evento||'',cliente:r.cliente||'',direccion:r.direccion||'',desde:r.fecha_desde||'',hasta:r.fecha_hasta||'',obs:obsVisible(r)}); setEditH(true); };
   const guardarHeader=async()=>{
+    if(_soloConRed()) return;
     const patch={evento:hd.evento.trim()||null,cliente:hd.cliente.trim()||null,direccion:hd.direccion.trim()||null,fecha_desde:hd.desde||null,fecha_hasta:hd.hasta||null};
+    const _obs=(hd.obs||'').trim();
+    if(_obs!==obsVisible(r)) patch.observacion=_obs||null;   // solo se toca si cambió (no pisa la marca vieja si no la editaron)
     const {error}=await sb.from('stock_remitos').update(patch).eq('id',r.id);
     if(error){ alert('No se pudo guardar los datos del remito.'); return; }
     setR(prev=>({...prev,...patch})); setEditH(false); if(showToast) showToast('Datos actualizados');
@@ -1359,7 +1404,7 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
 
   const cerrarRemito=async()=>{
     if(_soloConRed()) return;
-    const pend=(lineas||[]).filter(l=>!l.devuelto).length;
+    const pend=pendientesTotales();
     const nuevo = pend>0 ? 'incompleto' : 'cerrado';
     if(pend>0 && !confirm('Faltan '+pend+' ítem(s) por devolver. Se va a cerrar como INCOMPLETO hasta que los resuelvas (Devuelto / Perdido). ¿Continuar?')) return;
     const {error:_e}=await sb.from('stock_remitos').update({estado:nuevo}).eq('id',r.id); if(_e){ alert('No se pudo grabar: '+_e.message); return; }
@@ -1389,7 +1434,7 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
         await logHist({producto_id:l.producto_id,accion:'devolucion',detalle:'Devolución tardía — '+(r.evento||'remito')});
       }
     }
-    const restantes=(lineas||[]).filter(x=>x.id!==l.id && !x.devuelto).length;
+    const restantes=pendientesTotales(l.id);
     if(restantes===0 && (r.estado==='incompleto'||r.estado==='cerrado')){
       await sb.from('stock_remitos').update({estado:'cerrado'}).eq('id',r.id);
       setR(prev=>{const n={...prev};n.estado='cerrado';return n;}); if(showToast) showToast('Remito completo · cerrado');
@@ -1397,7 +1442,89 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
     loadLineas();
   };
 
-  const pendientes=(lineas||[]).filter(l=>!l.devuelto).length;
+  // ---- Nota por ítem (en series: por unidad) ----
+  const editarNota=async(l)=>{
+    if(_esPend(l)||_soloConRed()) return;
+    const t=prompt('Nota para este ítem (máx. 200 caracteres). Dejala vacía para borrarla:', l.nota||'');
+    if(t===null) return;
+    const v=t.trim();
+    if(v.length>200){ alert('La nota es muy larga ('+v.length+' caracteres). Máximo 200.'); return; }
+    const {error}=await sb.from('stock_remito_lineas').update({nota:v||null}).eq('id',l.id);
+    if(error){ alert('No se pudo guardar la nota: '+error.message); return; }
+    loadLineas();
+  };
+  const btnNota=(l)=> notaOk ? <button className="lin-x" title="Nota del ítem" style={{marginRight:6}} onClick={e=>{ e.stopPropagation(); editarNota(l); }}>✎</button> : null;
+
+  // ---- Material extra ----
+  const exNuevo=()=>{ if(_soloConRed()) return; setExForm({descripcion:'',cantidad:'1',de_quien:'',nota:''}); };
+  const exEditar=(x)=>{ if(_soloConRed()) return; const tocado=((Number(x.cantidad_devuelta)||0)+(Number(x.cantidad_perdida)||0))>0; setExForm({id:x.id,soloNota:tocado,descripcion:x.descripcion||'',cantidad:String(x.cantidad||1),de_quien:x.de_quien||'',nota:x.nota||''}); };
+  const exGuardar=async()=>{
+    if(exBusy||!exForm) return;
+    if(_soloConRed()) return;
+    const d=(exForm.descripcion||'').trim(); const c=Math.round(Number(exForm.cantidad));
+    const q=(exForm.de_quien||'').trim(); const n=(exForm.nota||'').trim();
+    if(!d){ alert('Poné qué es (descripción).'); return; }
+    if(d.length>200){ alert('La descripción es muy larga (máx. 200).'); return; }
+    if(!(c>0)){ alert('La cantidad tiene que ser 1 o más.'); return; }
+    if(q.length>120){ alert('"De quién" es muy largo (máx. 120).'); return; }
+    if(n.length>200){ alert('La nota es muy larga (máx. 200).'); return; }
+    setExBusy(true);
+    const row=exForm.soloNota ? {nota:n||null} : {descripcion:d,cantidad:c,de_quien:q||null,nota:n||null};   // con devoluciones solo se cambia la nota
+    const res = exForm.id
+      ? await sb.from('stock_remito_extra').update(row).eq('id',exForm.id)
+      : await sb.from('stock_remito_extra').insert(Object.assign({remito_id:r.id,empresa_id:EMPRESA_ID},row));
+    setExBusy(false);
+    if(res.error){ alert('No se pudo guardar el material extra: '+res.error.message); return; }
+    setExForm(null); loadExtras(); if(showToast) showToast(exForm.id?'Material extra actualizado':'Material extra agregado');
+  };
+  const exQuitar=async(x)=>{
+    if(exBusy) return;
+    if(_soloConRed()) return;
+    if(!confirm('¿Quitar "'+x.descripcion+'" del material extra?'+((enEvento||incompleto)?'\n\nOjo: el remito ya salió. Si lo quitás, deja de controlarse que vuelva al depósito.':''))) return;
+    setExBusy(true);
+    const {error}=await sb.from('stock_remito_extra').delete().eq('id',x.id);
+    setExBusy(false);
+    if(error){ alert('No se pudo quitar: '+error.message); return; }
+    loadExtras();
+  };
+  const exResolver=async(x,tipo)=>{
+    if(exBusy) return;
+    if(_soloConRed()) return;
+    const pend=_exPend(x); if(pend<=0){ loadExtras(); return; }
+    let q=pend;
+    if(pend>1){
+      const t=prompt('¿Cuántos "'+x.descripcion+'" '+(tipo==='perdido'?'se perdieron':'volvieron')+'? (pendientes: '+pend+')', String(pend));
+      if(t===null) return; q=Math.round(Number(t)); if(!(q>0)) return; q=Math.min(q,pend);
+    } else if(tipo==='perdido' && !confirm('¿Marcar "'+x.descripcion+'" como PERDIDO?')) return;
+    setExBusy(true);
+    const {data,error}=await sb.rpc(tipo==='perdido'?'stock_extra_perdido':'stock_extra_devolver',{p_extra:x.id,p_cantidad:q,p_op:_opId()});
+    setExBusy(false);
+    if(error){ alert('No se pudo grabar: '+error.message); return; }
+    if(data && data.ok===false && data.motivo!=='nada_pendiente') aviso('No se pudo grabar ('+data.motivo+')');
+    if(data && data.remito_cerrado){ setR(prev=>({...prev,estado:'cerrado'})); if(showToast) showToast('Remito completo · cerrado'); }
+    loadExtras();
+  };
+  const exEstado=(x)=>{ const dv=Number(x.cantidad_devuelta)||0, pd=Number(x.cantidad_perdida)||0, pe=_exPend(x);
+    if(pe<=0) return pd>0 ? <span className="lin-badge lost">{dv>0?('Devuelto '+dv+' · Perdido '+pd):'Perdido'}</span> : <span className="lin-badge ok">Devuelto</span>;
+    return <span className="lin-badge" style={{background:'#FFF4E5',color:'#8a5300'}}>{'Pendiente '+pe}{(dv||pd)?(' · volvió '+dv+(pd?(' · perdido '+pd):'')):''}</span>; };
+  const exPuedeResolver=enEvento||incompleto||r.estado==='cerrado';
+  const exFila=(x,soloDevolver)=>{ const dv=Number(x.cantidad_devuelta)||0, pd=Number(x.cantidad_perdida)||0, pe=_exPend(x), tocado=(dv+pd)>0;
+    return <div className={'lin-row'+(pe<=0?' dev':'')} key={x.id}>
+      <div className="lin-main">
+        <div className="lin-nm">{x.cantidad} × {x.descripcion}</div>
+        <div className="lin-sub">{x.de_quien?<span style={{color:'#888'}}>de: {x.de_quien}</span>:null}{x.de_quien&&x.nota?' · ':''}{x.nota?<span>Nota: {x.nota}</span>:null}</div>
+      </div>
+      <div className="lin-acts" style={{flexWrap:'wrap',justifyContent:'flex-end'}}>
+        {exEstado(x)}
+        {!soloDevolver&&!tocado&&r.estado!=='cerrado'&&<button className="lin-x" disabled={exBusy} onClick={()=>exEditar(x)}>Editar</button>}
+        {!soloDevolver&&!tocado&&r.estado!=='cerrado'&&<button className="lin-x" disabled={exBusy} onClick={()=>exQuitar(x)}>Quitar</button>}
+        {!soloDevolver&&tocado&&<button className="lin-x" disabled={exBusy} title="Nota" onClick={()=>exEditar(x)}>✎</button>}
+        {pe>0&&(exPuedeResolver||soloDevolver)&&<button className="lin-dev" disabled={exBusy} onClick={()=>exResolver(x,'devuelto')}>Devuelto</button>}
+        {pe>0&&(exPuedeResolver||soloDevolver)&&!soloDevolver&&<button className="lin-lost" disabled={exBusy} onClick={()=>exResolver(x,'perdido')}>Perdido</button>}
+      </div>
+    </div>; };
+
+  const pendientes=pendientesTotales();
   const totalUnidades=(lineas||[]).reduce((a,l)=>a+(l.unidad_id?1:(Number(l.cantidad)||0)),0);
   // Cluster de acciones/estado de UNA línea (unidad o granel). Se reutiliza en la fila
   // suelta (granel) y en cada serie dentro de un grupo desplegado.
@@ -1421,6 +1548,7 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
           <div className="rem-sub">{r.cliente||'—'} · {fmtRango(r.fecha_desde,r.fecha_hasta)}</div></div>
         <span className={'rem-est '+chipRemito(r).cls}>{chipRemito(r).txt}</span>
       </div>
+      {obsVisible(r)&&!editH&&<div className="rem-sub" style={{marginTop:6,whiteSpace:'pre-wrap'}}><b>Observaciones:</b> {obsVisible(r)}</div>}
 
       {!editH ?
         <button className="hbtn" style={{marginTop:6}} onClick={abrirEdit}>✏️ Editar datos del remito</button>
@@ -1431,6 +1559,7 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
           <div className="frow"><label>Dirección</label><input value={hd.direccion} onChange={e=>setHd({...hd,direccion:e.target.value})}/></div>
           <div className="frow"><label>Entrega</label><input type="date" value={hd.desde||''} onChange={e=>setHd({...hd,desde:e.target.value})}/></div>
           <div className="frow"><label>Devolución</label><input type="date" value={hd.hasta||''} onChange={e=>setHd({...hd,hasta:e.target.value})}/></div>
+          <div className="frow"><label>Observaciones</label><textarea rows={3} maxLength={500} value={hd.obs||''} onChange={e=>setHd({...hd,obs:e.target.value})} placeholder="Se imprime en el remito"/></div>
           <div className="row" style={{marginTop:8}}>
             <button className="btn-ghost" onClick={()=>setEditH(false)}>Cancelar</button>
             <button className="btn-save" onClick={guardarHeader}>Guardar datos</button>
@@ -1444,7 +1573,7 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
         {oficiales.map(function(x){ return <button key={x.id} className="btn-ghost wide" style={{marginTop:8,borderColor:'#1d3b6e',color:'#1d3b6e'}} onClick={()=>setVerOficial(x.id)}>🧾 Remito oficial {remNum(x)} · {(REM_EST[x.estado]||{}).txt}</button>; })}
         {remPuede(perfil)&&<button className="btn-ghost wide" style={{marginTop:8,borderColor:'#1d3b6e',color:'#1d3b6e'}} onClick={generarOficial} disabled={genOf||!REM_OFICIAL_ON} title={REM_OFICIAL_ON?'':REM_OFICIAL_MSG}>{!REM_OFICIAL_ON?'🧾 Remito oficial (deshabilitado por ahora)':(genOf?'Creando…':(oficiales.length?'🧾 Generar otro remito oficial':'🧾 Generar remito oficial'))}</button>}
       </div>
-      {imprimir&&<RemitoPrint r={r} lineas={lineas} onClose={()=>setImprimir(false)}/>}
+      {imprimir&&<RemitoPrint r={r} lineas={lineas} extras={extras} onClose={()=>setImprimir(false)}/>}
       {reubic&&(
         <div className="overlay" onClick={cerrarReubic}>
           <div className="sheet" onClick={e=>e.stopPropagation()} style={{maxWidth:460}}>
@@ -1509,6 +1638,10 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
             <button className="btn-save" disabled={busy} onClick={onScan}>{busy?'…':(modo==='devolver'?'Devolver':'Agregar')}</button>
           </div>
           {cam&&<CameraScan continuo={true} onDetected={procesar} onClose={()=>setCam(false)}/>}
+          {modo==='devolver'&&(extras||[]).some(x=>_exPend(x)>0)&&<div style={{marginTop:10}}>
+            <div style={{fontSize:13,fontWeight:600,marginBottom:4}}>Material extra pendiente (no tiene código: marcalo a mano)</div>
+            <div className="lin-list">{(extras||[]).filter(x=>_exPend(x)>0).map(x=>exFila(x,true))}</div>
+          </div>}
 
           <details className="lote">
             <summary>⌨️ Lote de pistola (varios códigos juntos)</summary>
@@ -1542,7 +1675,9 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
                <div className="lin-main">
                  <div className="lin-nm">{l._p?l._p.nombre:'(producto)'}</div>
                  <div className="lin-sub"><span>x{l.cantidad} · {(l._p&&l._p.codigo_granel)||'granel'}{(Number(l.cantidad_devuelta)>0)?' · '+l.cantidad_devuelta+' devueltos':''}</span></div>
+                 {l.nota&&<div className="lin-sub" style={{fontStyle:'italic'}}>Nota: {l.nota}</div>}
                </div>
+               {btnNota(l)}
                {accionesUnidad(l)}
              </div>); }
            const abierto=!!gAbiertos[it.key];
@@ -1557,20 +1692,39 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
                  onClick={()=>setGAbiertos(s=>({...s,[it.key]:!s[it.key]}))}>
                  <div className="lin-main">
                    <div className="lin-nm">{abierto?'▾ ':'▸ '}{it.nombre}</div>
-                   <div className="lin-sub">{it.items.length} unidad{it.items.length===1?'':'es'} · tocá para ver los códigos</div>
+                   <div className="lin-sub">{it.items.length} unidad{it.items.length===1?'':'es'} · tocá para ver los códigos{(()=>{ const nn=it.items.filter(x=>x.nota).length; return nn?(' · '+nn+' con nota'):''; })()}</div>
                  </div>
                  {chip}
                </div>
                {abierto&&<div style={{paddingLeft:16,borderLeft:'2px solid #e6e8ee',marginLeft:6,marginTop:4}}>
                  {it.items.map(function(l){ return (
                    <div className={'lin-row sub'+(l.devuelto?' dev':'')} key={l.id} style={{background:'transparent'}}>
-                     <div className="lin-main"><div className="lin-sub"><span className="mono">{l._u?l._u.codigo:'—'}</span></div></div>
+                     <div className="lin-main"><div className="lin-sub"><span className="mono">{l._u?l._u.codigo:'—'}</span>{l.nota?<span style={{fontStyle:'italic'}}>{' · Nota: '+l.nota}</span>:null}</div></div>
+                     {btnNota(l)}
                      {accionesUnidad(l)}
                    </div>); })}
                </div>}
              </div>);
          })}</div>;
        })()}
+
+      {extraOk&&<div className="card" style={{marginTop:12,marginBottom:12}}>
+        <div className="lin-head">Material extra{(()=>{ const n=(extras||[]).filter(x=>_exPend(x)>0).length; return n?<span style={{color:'#C0392B'}}>{' · pendientes: '+n}</span>:null; })()}
+          {r.estado!=='cerrado'&&!exForm&&<button className="btn-ghost" style={{float:'right',fontSize:12,padding:'2px 8px'}} disabled={exBusy} onClick={exNuevo}>+ Agregar</button>}</div>
+        <div className="muted" style={{fontSize:12,margin:'2px 0 6px'}}>Material que no es nuestro (de un proveedor, del cliente…). Tiene que volver al depósito.</div>
+        {exForm&&<div className="edit-head" style={{marginBottom:8}}>
+          <div className="frow"><label>Descripción</label><input value={exForm.descripcion} maxLength={200} disabled={exForm.soloNota} onChange={e=>setExForm({...exForm,descripcion:e.target.value})} placeholder="Ej: Consola Yamaha CL5 alquilada"/></div>
+          <div className="frow"><label>Cantidad</label><input type="number" min="1" value={exForm.cantidad} disabled={exForm.soloNota} onChange={e=>setExForm({...exForm,cantidad:e.target.value})}/></div>
+          <div className="frow"><label>De quién (opcional, no se imprime)</label><input value={exForm.de_quien} maxLength={120} disabled={exForm.soloNota} onChange={e=>setExForm({...exForm,de_quien:e.target.value})} placeholder="Proveedor / cliente"/></div>
+          <div className="frow"><label>Nota (opcional)</label><input value={exForm.nota} maxLength={200} onChange={e=>setExForm({...exForm,nota:e.target.value})}/></div>
+          {exForm.soloNota&&<div className="muted" style={{fontSize:12}}>Ya tiene devoluciones registradas: solo se puede cambiar la nota.</div>}
+          <div className="row" style={{marginTop:8}}>
+            <button className="btn-ghost" onClick={()=>setExForm(null)}>Cancelar</button>
+            <button className="btn-save" disabled={exBusy} onClick={exGuardar}>{exBusy?'Guardando…':(exForm.id?'Guardar':'Agregar')}</button>
+          </div>
+        </div>}
+        {(extras||[]).length===0&&!exForm?<div className="muted" style={{fontSize:13}}>Sin material extra.</div>:<div className="lin-list">{(extras||[]).map(x=>exFila(x,false))}</div>}
+      </div>}
 
       {activo&&<div className="det-actions">
         {armando&&puedeGestion&&<button className="btn-primary wide" onClick={marcarPreparado}>✔ Marcar como preparado</button>}
