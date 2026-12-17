@@ -878,7 +878,7 @@ function RemitoPrint({r,lineas,extras,onClose}){
               {grupos.map(function(g,i){
                 const cod = !mostrarCodigos ? '' : (g.serial ? g.codes.join(', ') : g.granel);
                 return <React.Fragment key={i}><tr><td style={{textAlign:'center'}}>{g.cant}</td><td>{g.nombre}{g.dev?' (devuelto)':''}</td><td className="rmono" style={{whiteSpace:'normal',wordBreak:'break-word'}}>{cod}</td></tr>
-                  {g.notas.length>0&&<tr><td></td><td colSpan={2} style={{fontSize:'0.85em',fontStyle:'italic',color:'#444'}}>{g.notas.map(function(n,j){ return <div key={j}>{'Nota'+(n.cod?(' ('+n.cod+')'):'')+': '+n.t}</div>; })}</td></tr>}
+                  {g.notas.length>0&&<tr><td></td><td colSpan={2} style={{fontSize:'0.85em',fontStyle:'italic',color:'#444'}}>{g.notas.map(function(n,j){ return <div key={j}>{'Nota'+(n.cod&&mostrarCodigos?(' ('+n.cod+')'):'')+': '+n.t}</div>; })}</td></tr>}
                 </React.Fragment>;
               })}
             </tbody>
@@ -1068,7 +1068,7 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
   const [hd,setHd]=useState({evento:'',cliente:'',direccion:'',desde:'',hasta:'',obs:''});
   const [notaOk,setNotaOk]=useState(true);      // false si la base todavía no tiene la columna "nota" (migración 17/12 sin aplicar)
   const [extras,setExtras]=useState([]);        // Material extra (no es de Tabia'S Sound): siempre vuelve al depósito
-  const [extraOk,setExtraOk]=useState(true);    // false si la base todavía no tiene la tabla stock_remito_extra
+  const [extraOk,setExtraOk]=useState(null);    // false si la base todavía no tiene la tabla stock_remito_extra
   const [exForm,setExForm]=useState(null);      // {id?,descripcion,cantidad,de_quien,nota} alta/edición en curso
   const [exBusy,setExBusy]=useState(false);     // protección contra doble clic
   const [reubic,setReubic]=useState(null);   // {tipo,code,u,p,lineaX,remitoX,maxQty,futuro,masRemitos}
@@ -1087,8 +1087,8 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
     let {data:ls,error:_el}=await sb.from('stock_remito_lineas')
       .select(_COLS+',nota')
       .eq('remito_id',r.id).order('fecha_salida',{ascending:true,nullsFirst:true});
-    if(_el && /nota/i.test(String(_el.message||''))){   // base sin la columna nota todavía: se sigue como antes
-      setNotaOk(false);
+    if(_el && (/nota/i.test(String(_el.message||''))||OFF.esRed(_el))){   // base sin la columna nota todavía (o sin red): se sigue como antes
+      if(!OFF.esRed(_el)) setNotaOk(false);
       ({data:ls}=await sb.from('stock_remito_lineas').select(_COLS).eq('remito_id',r.id).order('fecha_salida',{ascending:true,nullsFirst:true}));
     }
     const lns=ls||[];
@@ -1147,7 +1147,8 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
   // Si el remito de origen quedó sin pendientes y estaba incompleto/cerrado, pasa a cerrado (igual que el resto de la app)
   const maybeCerrar=async(remId)=>{
     const {data:ls}=await sb.from('stock_remito_lineas').select('devuelto').eq('remito_id',remId);
-    const {data:xs}=await sb.from('stock_remito_extra').select('cantidad,cantidad_devuelta,cantidad_perdida').eq('remito_id',remId);   // si la tabla no existe: xs=null → 0
+    const {data:xs,error:_ex}=await sb.from('stock_remito_extra').select('cantidad,cantidad_devuelta,cantidad_perdida').eq('remito_id',remId);   // si la tabla no existe: xs=null → 0
+    if(_ex && !/stock_remito_extra|relation|schema cache/i.test(String(_ex.message||''))) return;   // no se pudo saber si hay extras: no se cierra
     const restantes=(ls||[]).filter(x=>!x.devuelto).length + (xs||[]).filter(x=>_exPend(x)>0).length;
     const {data:rr}=await sb.from('stock_remitos').select('estado').eq('id',remId).maybeSingle();
     if(restantes===0 && rr && (rr.estado==='incompleto'||rr.estado==='cerrado')){
@@ -1524,7 +1525,7 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
       </div>
     </div>; };
 
-  const pendientes=pendientesTotales();
+  const pendientes=(lineas||[]).filter(l=>!l.devuelto).length;   // encabezado de Ítems: solo los propios (los extras tienen su tarjeta)
   const totalUnidades=(lineas||[]).reduce((a,l)=>a+(l.unidad_id?1:(Number(l.cantidad)||0)),0);
   // Cluster de acciones/estado de UNA línea (unidad o granel). Se reutiliza en la fila
   // suelta (granel) y en cada serie dentro de un grupo desplegado.
@@ -1559,7 +1560,7 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
           <div className="frow"><label>Dirección</label><input value={hd.direccion} onChange={e=>setHd({...hd,direccion:e.target.value})}/></div>
           <div className="frow"><label>Entrega</label><input type="date" value={hd.desde||''} onChange={e=>setHd({...hd,desde:e.target.value})}/></div>
           <div className="frow"><label>Devolución</label><input type="date" value={hd.hasta||''} onChange={e=>setHd({...hd,hasta:e.target.value})}/></div>
-          <div className="frow"><label>Observaciones</label><textarea rows={3} maxLength={500} value={hd.obs||''} onChange={e=>setHd({...hd,obs:e.target.value})} placeholder="Se imprime en el remito"/></div>
+          {r.es_automatico===undefined&&r.observacion===OBS_AUTO?null:<div className="frow"><label>Observaciones</label><textarea rows={3} maxLength={500} value={hd.obs||''} onChange={e=>setHd({...hd,obs:e.target.value})} placeholder="Se imprime en el remito"/></div>}
           <div className="row" style={{marginTop:8}}>
             <button className="btn-ghost" onClick={()=>setEditH(false)}>Cancelar</button>
             <button className="btn-save" onClick={guardarHeader}>Guardar datos</button>
@@ -1708,10 +1709,10 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
          })}</div>;
        })()}
 
-      {extraOk&&<div className="card" style={{marginTop:12,marginBottom:12}}>
+      {extraOk===true&&<div className="card" style={{marginTop:12,marginBottom:12}}>
         <div className="lin-head">Material extra{(()=>{ const n=(extras||[]).filter(x=>_exPend(x)>0).length; return n?<span style={{color:'#C0392B'}}>{' · pendientes: '+n}</span>:null; })()}
           {r.estado!=='cerrado'&&!exForm&&<button className="btn-ghost" style={{float:'right',fontSize:12,padding:'2px 8px'}} disabled={exBusy} onClick={exNuevo}>+ Agregar</button>}</div>
-        <div className="muted" style={{fontSize:12,margin:'2px 0 6px'}}>Material que no es nuestro (de un proveedor, del cliente…). Tiene que volver al depósito.</div>
+        
         {exForm&&<div className="edit-head" style={{marginBottom:8}}>
           <div className="frow"><label>Descripción</label><input value={exForm.descripcion} maxLength={200} disabled={exForm.soloNota} onChange={e=>setExForm({...exForm,descripcion:e.target.value})} placeholder="Ej: Consola Yamaha CL5 alquilada"/></div>
           <div className="frow"><label>Cantidad</label><input type="number" min="1" value={exForm.cantidad} disabled={exForm.soloNota} onChange={e=>setExForm({...exForm,cantidad:e.target.value})}/></div>
