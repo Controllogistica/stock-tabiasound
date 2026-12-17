@@ -2073,13 +2073,17 @@ function BarraSinConexion(){
   useEffect(()=>{
     const f=()=>setN(x=>x+1); window.addEventListener('stock-off',f);
     const sube=()=>{ OFF.subir(); };
-    window.addEventListener('online',sube);
+    window.addEventListener('online',sube); window.addEventListener('offline',f);
     OFF.guardarCatalogo(); OFF.catalogo().then(setCat);
     const t1=setInterval(sube,20000), t2=setInterval(()=>{ if(!OFF.sinRed()) OFF.guardarCatalogo().then(()=>OFF.catalogo().then(setCat)); },30*60000);
     setTimeout(sube,3000);
-    return ()=>{ window.removeEventListener('stock-off',f); window.removeEventListener('online',sube); clearInterval(t1); clearInterval(t2); };
+    return ()=>{ window.removeEventListener('stock-off',f); window.removeEventListener('online',sube); window.removeEventListener('offline',f); clearInterval(t1); clearInterval(t2); };
   },[]);
-  const sin=OFF.sinRed(), n=OFF.cola().length, conf=OFF.conflictos(), area=OFF.area();
+  const sin=OFF.sinRed()||navigator.onLine===false, n=OFF.cola().length, conf=OFF.conflictos(), area=OFF.area();
+  // Con todo en orden la barra no se ve (la app queda igual que siempre). Aparece sin conexión, con movimientos por subir o con conflictos.
+  // También se ve al entrar con ?offline=1 (para elegir el área de la PC).
+  const conUrl=(()=>{ try{ return new URLSearchParams(location.search).get('offline')==='1'; }catch(e){ return false; } })();
+  if(!sin && !n && !conf.length && !conUrl) return null;
   const hm=t=>{ if(!t) return '—'; const d=new Date(t); return d.toLocaleDateString('es-AR',{day:'2-digit',month:'2-digit'})+' '+d.toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit'}); };
   const bg=conf.length?'#B91C1C':(sin?'#C2410C':(n?'#B45309':'#15803D'));
   const txt=sin?('Sin conexión · datos del '+hm(OFF.ultimoDato())+(n?(' · '+n+' movimiento'+(n===1?'':'s')+' sin subir'):'')):(n?((OFF.subiendo()?'Subiendo ':'Por subir: ')+n+' movimiento'+(n===1?'':'s')+'…'):'En línea · modo sin conexión listo'+(cat?(' (catálogo '+hm(cat.t)+')'):''));
