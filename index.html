@@ -277,6 +277,12 @@
 .adj-row a{text-decoration:none}
 .adj-upload{cursor:pointer;display:inline-flex}
 .adj-upload.dis{opacity:.6;pointer-events:none}
+.adj-drop{border:2px dashed #bbb;border-radius:10px;padding:14px;text-align:center;background:#fafafa;cursor:pointer;font-size:14px;color:#334;margin-top:8px}
+.adj-drop.on{background:#eef5ff;border-color:#2D5FA3}
+.adj-drop.dis{opacity:.6;pointer-events:none}
+.adj-pend{display:flex;align-items:center;gap:8px;margin-top:6px;font-size:13px}
+.adj-pend .n{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.img-block.drop-on{outline:3px dashed #2D5FA3;outline-offset:-6px;background:#eef5ff}
 .rem-est.e-incompleto{background:#FFEAD5;color:#C2410C}
 .rem-est.e-retrasado{background:#FDECEC;color:#b42318}
 .e-incompleto{background:#FFEAD5;color:#C2410C}
@@ -376,11 +382,20 @@
 window.onerror=function(msg){var r=document.getElementById('root');
   if(r&&r.children.length===0){r.style.background='#fff';
     r.innerHTML='<div style="padding:30px;font-family:system-ui;color:#b00"><h3>Se produjo un error al iniciar</h3><pre style="white-space:pre-wrap;font-size:13px">'+msg+'</pre></div>';}};
+/* Si se suelta un archivo FUERA de un recuadro de subida (data-dropzone), que el navegador no lo abra (se perdería la pantalla). */
+(function(){
+  function esArch(ev){ var t=ev.dataTransfer&&ev.dataTransfer.types; return !!t&&Array.prototype.indexOf.call(t,'Files')>=0; }
+  function enZona(ev){ var el=ev.target; if(el&&el.nodeType!==1) el=el.parentElement; return !!(el&&el.closest&&el.closest('[data-dropzone]')); }
+  ['dragover','drop'].forEach(function(n){ window.addEventListener(n,function(ev){ if(!ev.defaultPrevented&&esArch(ev)&&!enZona(ev)){ ev.preventDefault(); if(ev.dataTransfer) ev.dataTransfer.dropEffect='none'; } }); });
+})();
 </script>
 <!-- Las librerías (React, ReactDOM, Babel, Supabase) se cargan dinámicamente más abajo, con CDN de respaldo -->
 
 <script type="text/plain" id="appsrc">
 const { useState, useEffect, useRef, useCallback } = React;
+/* ¿El archivo cumple el "accept" del input? (al arrastrar, el navegador no filtra como en el selector) */
+function archAcepta(f,accept){ if(!accept) return true; const n=String(f.name||'').toLowerCase(), t=String(f.type||'').toLowerCase();
+  return accept.split(',').map(x=>x.trim().toLowerCase()).filter(Boolean).some(a=> a[0]==='.'?n.endsWith(a):(a.slice(-2)==='/*'?t.indexOf(a.slice(0,-1))===0:t===a)); }
 
 /* ====== CONFIG ====== */
 const SUPABASE_URL = "https://qnpcrhapvyynwvuljxze.supabase.co";
@@ -1064,6 +1079,10 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
   }
   const [gAbiertos,setGAbiertos]=useState({}); // grupos de series desplegados en el armado
   const [subiendoAdj,setSubiendoAdj]=useState(false);
+  const [pendAdj,setPendAdj]=useState([]);      // archivos elegidos/arrastrados que faltan subir (los que fallan quedan acá con el motivo)
+  const [msgAdj,setMsgAdj]=useState(null);      // {t, tipo}
+  const [dragAdj,setDragAdj]=useState(false);
+  const adjInputRef=useRef(null);
   const [editH,setEditH]=useState(false);
   const [hd,setHd]=useState({evento:'',cliente:'',direccion:'',desde:'',hasta:'',obs:''});
   const [notaOk,setNotaOk]=useState(true);      // false si la base todavía no tiene la columna "nota" (migración 17/12 sin aplicar)
@@ -1354,7 +1373,21 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
     if(showToast) showToast('Remito descartado');
     onBack();
   };
-  const subirAdjunto=async(file)=>{ if(!file) return; setSubiendoAdj(true); const ext=(file.name.split('.').pop()||'bin').toLowerCase(); const path='remitos/'+r.id+'/'+Date.now()+'.'+ext; const up=await sb.storage.from('productos').upload(path,file,{upsert:true,cacheControl:'3600'}); if(up.error){ setSubiendoAdj(false); alert('No se pudo subir el archivo ('+up.error.message+')'); return; } const pu=sb.storage.from('productos').getPublicUrl(path); const url=pu.data.publicUrl; const ins=await sb.from('stock_remito_adjuntos').insert({remito_id:r.id,url:url,nombre:file.name,path:path}); if(ins.error){ setSubiendoAdj(false); alert('No se pudo guardar el adjunto ('+ins.error.message+')'); return; } await cargarAdjuntos(); setSubiendoAdj(false); };
+  /* Adjuntos: se pueden elegir varios juntos o arrastrarlos; se suben de a uno con los mismos controles de siempre. */
+  const ADJ_ACCEPT='.pdf,.xls,.xlsx,.doc,.docx,.csv,.jpg,.jpeg,.png,.heic,.webp,image/*';
+  const subirUnAdjunto=async(file)=>{ const ext=(file.name.split('.').pop()||'bin').toLowerCase(); const path='remitos/'+r.id+'/'+Date.now()+'-'+Math.random().toString(36).slice(2,6)+'.'+ext; const up=await sb.storage.from('productos').upload(path,file,{upsert:true,cacheControl:'3600'}); if(up.error) return 'no se pudo subir el archivo ('+up.error.message+')'; const pu=sb.storage.from('productos').getPublicUrl(path); const url=pu.data.publicUrl; const ins=await sb.from('stock_remito_adjuntos').insert({remito_id:r.id,url:url,nombre:file.name,path:path}); if(ins.error) return 'no se pudo guardar el adjunto ('+ins.error.message+')'; return null; };
+  const agregarAdj=(files,arrastrados)=>{ if(subiendoAdj) return; const av=[]; let fs=files||[];
+    if(arrastrados){ const malos=fs.filter(f=>!archAcepta(f,ADJ_ACCEPT)); if(malos.length) av.push('Ese tipo de archivo no se acepta: '+malos.map(f=>f.name).join(', ')+'.'); fs=fs.filter(f=>archAcepta(f,ADJ_ACCEPT)); }
+    const L=pendAdj.slice(); let tope=false;
+    fs.forEach(f=>{ if(L.some(x=>x.f.name===f.name&&x.f.size===f.size)) return; if(L.length>=30){ tope=true; return; } L.push({f:f,err:null}); });
+    if(tope) av.push('Máximo 30 archivos por vez.');
+    setPendAdj(L); setMsgAdj(av.length?{t:av.join('\n'),tipo:'err'}:null); };
+  const subirAdjuntos=async()=>{ const L=pendAdj.slice(); if(!L.length||subiendoAdj) return; setSubiendoAdj(true); const fallas=[]; let ok=0;
+    for(let i=0;i<L.length;i++){ setMsgAdj({t:'Subiendo '+(i+1)+' de '+L.length+'… ('+L[i].f.name+')'}); let err; try{ err=await subirUnAdjunto(L[i].f); }catch(ex){ err=(ex&&ex.message)||String(ex)||'error'; } if(err) fallas.push({f:L[i].f,err:err}); else ok++; }
+    if(ok) await cargarAdjuntos();   // se refresca la lista una sola vez
+    setPendAdj(fallas); setSubiendoAdj(false);   // los que fallaron quedan en la lista para reintentar
+    if(!fallas.length) setMsgAdj({t:ok===1?'Listo, el archivo quedó adjunto.':('Listo, se adjuntaron los '+ok+' archivos.'),tipo:'ok'});
+    else setMsgAdj({t:(ok?('Se adjuntaron '+ok+'. '):'')+'No se pudieron subir '+fallas.length+':\n'+fallas.map(x=>'• '+x.f.name+': '+x.err).join('\n')+'\nQuedaron en la lista para reintentar.',tipo:'err'}); };
   const quitarAdjunto=async(adjId)=>{ if(!confirm('¿Quitar este archivo adjunto?')) return; const del=await sb.from('stock_remito_adjuntos').delete().eq('id',adjId); if(del&&del.error){ alert('No se pudo quitar ('+del.error.message+')'); return; } await cargarAdjuntos(); };
 
   const abrirEdit=()=>{ setHd({evento:r.evento||'',cliente:r.cliente||'',direccion:r.direccion||'',desde:r.fecha_desde||'',hasta:r.fecha_hasta||'',obs:obsVisible(r)}); setEditH(true); };
@@ -1617,11 +1650,18 @@ function RemitoDetalle({remito,perfil,showToast,onBack}){
         <div className="adj-title">📎 Adjunto (lista / archivo)</div>
         {adjuntos.map(function(a){ return (<div className="adj-row" key={a.id}><a href={a.url} target="_blank" rel="noopener noreferrer" className="hbtn" style={{display:'inline-flex',alignItems:'center',gap:'8px',cursor:'pointer'}} onClick={function(ev){ ev.preventDefault(); setPreview(a); }}>{(/\.(jpg|jpeg|png|heic|webp|gif)$/i).test(a.nombre||'')?<img src={a.url} alt="" style={{width:42,height:42,objectFit:'cover',borderRadius:6,border:'1px solid #ddd'}}/>:'📎 '}{a.nombre||'Abrir archivo'}</a><button className="lin-x" onClick={function(){ quitarAdjunto(a.id); }}>Quitar</button></div>); })}
           {adoptOpen&&(<div className="overlay" onClick={function(){ setAdoptOpen(false); }}><div className="sheet" onClick={function(e){ e.stopPropagation(); }} style={{maxWidth:520}}><div className="sheet-head"><div className="t">Adoptar a evento</div><button className="icon-btn" style={{background:'#F1F3F5',color:'#444'}} onClick={function(){ setAdoptOpen(false); }}>✕</button></div><div style={{padding:'6px 2px 2px'}}>{(!adoptRows||!adoptRows.length)?<div className="muted" style={{padding:'10px 2px'}}>No encontré eventos de este cliente con fechas cercanas. Revisá las fechas/cliente del remito, o confirmá el presupuesto primero.</div>:<div><div className="muted" style={{marginBottom:6,fontSize:13}}>¿A qué evento y área corresponde este remito?</div><select value={proySel} onChange={function(e){ setProySel(e.target.value); }} style={{width:'100%',padding:'9px 10px',border:'1px solid #ccc',borderRadius:8,fontSize:14}}><option value="">— Elegí evento · área —</option>{adoptRows.map(function(x){ return <option key={x.proyecto_id} value={x.proyecto_id}>{'#'+x.evento_num+' '+(x.evento_nombre||'')+' · '+x.area_label+(x.fecha?' · '+x.fecha:'')+(x.ocupado?' (ya tiene remito)':'')}</option>; })}</select><button className="btn-ghost wide" style={{marginTop:14,borderColor:'#7a4fd6',color:'#7a4fd6'}} onClick={adoptarEvento} disabled={adoptBusy||!proySel}>{adoptBusy?'Adoptando…':'🔗 Adoptar a este evento'}</button></div>}</div></div></div>)}{preview&&(<div className="overlay" onClick={function(){ setPreview(null); }}><div className="sheet" onClick={function(e){ e.stopPropagation(); }} style={{maxWidth:900,width:'94vw'}}><div style={{fontWeight:600,marginBottom:8,wordBreak:'break-all'}}>{preview.nombre||'Adjunto'}</div>{(/\.(jpg|jpeg|png|heic|webp|gif)$/i).test(preview.nombre||'')?<img src={preview.url} alt="" style={{maxWidth:'100%',maxHeight:'82vh',borderRadius:8,display:'block',margin:'0 auto'}}/>:<div className="muted" style={{padding:'14px 0'}}>Este archivo no tiene vista previa. Tocá "Abrir" para verlo.</div>}<div style={{display:'flex',gap:8,marginTop:14,justifyContent:'flex-end'}}><a href={preview.url} target="_blank" rel="noopener noreferrer" className="hbtn">Abrir</a><button className="lin-x" onClick={function(){ setPreview(null); }}>Cerrar</button></div></div></div>)}
-          <label className={'hbtn adj-upload'+(subiendoAdj?' dis':'')}>
-            {subiendoAdj?'Subiendo…':'Adjuntar archivo o foto'}
-            <input type="file" accept=".pdf,.xls,.xlsx,.doc,.docx,.csv,.jpg,.jpeg,.png,.heic,.webp,image/*" style={{display:'none'}} disabled={subiendoAdj}
-              onChange={e=>{ const f=e.target.files&&e.target.files[0]; e.target.value=''; subirAdjunto(f); }}/>
-          </label>
+          <div data-dropzone="1" className={'adj-drop'+(dragAdj?' on':'')+(subiendoAdj?' dis':'')}
+            onClick={()=>{ if(!subiendoAdj&&adjInputRef.current) adjInputRef.current.click(); }}
+            onDragOver={e=>{ e.preventDefault(); if(!dragAdj) setDragAdj(true); }}
+            onDragLeave={e=>{ if(!e.currentTarget.contains(e.relatedTarget)) setDragAdj(false); }}
+            onDrop={e=>{ e.preventDefault(); setDragAdj(false); agregarAdj(Array.from((e.dataTransfer&&e.dataTransfer.files)||[]),true); }}>
+            📎 Arrastrá los archivos acá o <u>tocá para elegirlos</u>
+          </div>
+          <input ref={adjInputRef} type="file" multiple accept={ADJ_ACCEPT} style={{display:'none'}} disabled={subiendoAdj}
+            onChange={e=>{ const fs=Array.from(e.target.files||[]); e.target.value=''; agregarAdj(fs,false); }}/>
+          {pendAdj.map(function(x,i){ return (<div className="adj-pend" key={i+'-'+x.f.name}><span className="n" title={x.f.name}>📄 {x.f.name} <span style={{fontSize:12,color:'var(--muted)'}}>· {(x.f.size/1048576).toFixed(1)} MB</span>{x.err?<span style={{color:'#b42318',fontSize:12}}> — {x.err}</span>:null}</span>{!subiendoAdj&&<button className="lin-x" title="Sacar de la lista" onClick={function(){ setPendAdj(pendAdj.filter(function(_y,j){ return j!==i; })); setMsgAdj(null); }}>✕</button>}</div>); })}
+          {pendAdj.length>0&&<div style={{display:'flex',justifyContent:'flex-end',marginTop:8}}><button className="btn-save" disabled={subiendoAdj} onClick={subirAdjuntos}>{subiendoAdj?'Subiendo…':(pendAdj.length===1?'Subir 1 archivo':('Subir '+pendAdj.length+' archivos'))}</button></div>}
+          {msgAdj&&<div style={{marginTop:6,fontSize:13,whiteSpace:'pre-line',color:msgAdj.tipo==='err'?'#b42318':(msgAdj.tipo==='ok'?'#1E7A4C':'#666')}}>{msgAdj.t}</div>}
       </div>
 
       {activo&&
@@ -2562,6 +2602,7 @@ function ProductModal({p,areas,canEdit,isAdmin,onClose}){
   const [units,setUnits]=useState(null);
   const [saving,setSaving]=useState(false);
   const [uploading,setUploading]=useState(false);
+  const [dragFoto,setDragFoto]=useState(false);
   const [userId,setUserId]=useState(null);
   const [adding,setAdding]=useState(false);
   const [newCode,setNewCode]=useState('');
@@ -2713,7 +2754,10 @@ function ProductModal({p,areas,canEdit,isAdmin,onClose}){
         </div>
         <div className="sheet-body">
           {archivado&&<div className="arch-banner">📦 Este producto está <b>archivado</b>. Restauralo para volver a usarlo.</div>}
-          <div className="img-block">
+          <div className={'img-block'+(dragFoto?' drop-on':'')} data-dropzone={canEdit?'1':undefined}
+            onDragOver={canEdit?(e=>{ e.preventDefault(); if(!dragFoto) setDragFoto(true); }):undefined}
+            onDragLeave={canEdit?(e=>{ if(!e.currentTarget.contains(e.relatedTarget)) setDragFoto(false); }):undefined}
+            onDrop={canEdit?(e=>{ e.preventDefault(); setDragFoto(false); if(uploading) return; const f=e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files[0]; if(!f) return; if(!archAcepta(f,'image/*')){ alert('Para la foto del producto arrastrá una imagen (JPG, PNG…).'); return; } upload({target:{files:[f]}}); }):undefined}>
             {img?<img src={img} alt=""/>:<span style={{fontSize:40}}>📦</span>}
             {canEdit&&<label className="img-upload">{uploading?'Subiendo…':'📷 Foto'}
               <input type="file" accept="image/*" onChange={upload} disabled={uploading}/></label>}
